@@ -259,11 +259,19 @@ const escHtml = (t: any) => String(t == null ? "" : t).replace(/&/g, "&amp;").re
  * A message the admin writes. The text is escaped (it can never inject markup), blank lines start a
  * new paragraph, and {name} / {loans} are filled in per borrower.
  */
-function announcementEmail(cfg: Config, { name, loans, subject, message, button }: { name: string; loans: any; subject: string; message: string; button?: boolean }) {
+function announcementEmail(cfg: Config, { name, loans, subject, message, button, image }: { name: string; loans: any; subject: string; message: string; button?: boolean; image?: string }) {
   const loansText = (loans || []).filter(Boolean).join(", ");
   const fill = (t: any) => String(t).replace(/\{name\}/gi, () => name || "").replace(/\{loans?\}/gi, () => loansText);
+  // An optional picture (e.g. a screenshot). A line that says only {picture} puts it right there; otherwise it
+  // goes after the message. A path such as /announcements/x.png is read as a file on the portal's own site.
+  const src = pictureUrl(cfg, image);
+  const pic = src ? `<div style="margin:0 0 20px;text-align:center;"><img src="${escHtml(src)}" alt="Screenshot" width="320" style="display:inline-block;width:100%;max-width:320px;height:auto;border:1px solid #e2e8f0;border-radius:12px;"></div>` : "";
+  let placed = false;
   const paras = fill(message).split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)
-    .map((p) => text(escHtml(p).replace(/\n/g, "<br>")).replace("margin:0 0 22px", "margin:0 0 16px")).join("");
+    .map((p) => {
+      if (/^\{picture\}$/i.test(p)) { if (placed) return ""; placed = true; return pic; }
+      return text(escHtml(p).replace(/\n/g, "<br>")).replace("margin:0 0 22px", "margin:0 0 16px");
+    }).join("") + (placed ? "" : pic);
   const body = title(escHtml(fill(subject)))
     + text(`Hi ${escHtml(name)},`)
     + paras
@@ -272,5 +280,14 @@ function announcementEmail(cfg: Config, { name, loans, subject, message, button 
   return { subject: fill(subject), html: shell(cfg, "Announcement", body, "Sent to our borrowers by " + cfg.COMPANY_NAME + ".") };
 }
 const button_ = (cfg: Config) => button(cfg, "Open my portal");
+
+/** The picture's address: https, or a path on the portal's own site. Anything else is dropped. */
+function pictureUrl(cfg: Config, image?: string): string {
+  const v = String(image || "").trim();
+  if (!v) return "";
+  if (/^https:\/\/[^\s"'<>]+$/.test(v)) return v;
+  if (/^\/(?!\/)[A-Za-z0-9_\-./]+$/.test(v) && !v.includes("..")) return String(cfg.PORTAL_URL || "").replace(/\/+$/, "") + v;
+  return "";
+}
 
 export { announcementEmail, lateFeeNoticeEmail, resetPinEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };

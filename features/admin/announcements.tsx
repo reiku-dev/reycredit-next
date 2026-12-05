@@ -50,11 +50,12 @@ function GeneralAnnouncement() {
   const [subject, setSubject] = React.useState("");
   const [message, setMessage] = React.useState("");
   const [button, setButton] = React.useState(true);
+  const [image, setImage] = React.useState("");
   const [testTo, setTestTo] = React.useState("");
   const [preview, setPreview] = React.useState<{ html: string; subject: string } | null>(null);
   const [confirm, setConfirm] = React.useState(false);
   const aud = useQuery({ queryKey: ["audience", audience], queryFn: () => rpcRead("getAnnouncementAudience", audience) });
-  const payload = { audience, subject, message, button };
+  const payload = { audience, subject, message, button, image };
 
   const prev = useMutation({
     mutationFn: async () => rpcRead("previewAnnouncement", payload) as Promise<{ html: string; subject: string }>,
@@ -93,7 +94,13 @@ function GeneralAnnouncement() {
         <Field label="Message" htmlFor="an-msg">
           <textarea id="an-msg" value={message} onChange={(e) => setMessage(e.target.value)} rows={6} maxLength={5000} className="w-full rounded-md border border-input bg-card px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-ring" />
         </Field>
-        <label className="flex items-center gap-2 text-sm"><Checkbox checked={button} onCheckedChange={(c) => setButton(c === true)} /> Include a “Open my account” button</label>
+        <Field label="Picture (optional)" htmlFor="an-img" hint="A screenshot shown in the email. Put {picture} on its own line in the message to choose where; otherwise it goes after the message.">
+          <div className="flex gap-2">
+            <Input id="an-img" placeholder="https://… or /announcements/notifications-bell.png" value={image} onChange={(e) => setImage(e.target.value)} maxLength={500} />
+            <Button type="button" variant="outline" onClick={() => setImage("/announcements/notifications-bell.png")}>Bell picture</Button>
+          </div>
+        </Field>
+        <label className="flex items-center gap-2 text-sm"><Checkbox checked={button} onCheckedChange={(c) => setButton(c === true)} /> Include an “Open my portal” button</label>
         <div className="flex flex-wrap items-end gap-2 border-t pt-4">
           <Field label="Send a test to" htmlFor="an-test" className="min-w-0 flex-1">
             <Input id="an-test" type="email" placeholder="you@email.com" value={testTo} onChange={(e) => setTestTo(e.target.value)} />

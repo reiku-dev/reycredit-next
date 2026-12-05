@@ -1359,7 +1359,11 @@ function parseAnnouncement(d: any) {
   if (subject.length > 150) return { error: "Keep the subject under 150 characters." };
   if (!message) return { error: "Write the message." };
   if (message.length > 5000) return { error: "Keep the message under 5,000 characters." };
-  return { subject, message, kind, button: d.button !== false, resendAll: !!d.resendAll };
+  const image = String((d && d.image) || "").trim();
+  if (image && (image.length > 500 || !(/^https:\/\/[^\s"'<>]+$/.test(image) || (/^\/(?!\/)[A-Za-z0-9_\-./]+$/.test(image) && !image.includes(".."))))) {
+    return { error: "The picture link must start with https:// (or be a path like /announcements/notifications-bell.png)." };
+  }
+  return { subject, message, kind, button: d.button !== false, resendAll: !!d.resendAll, image };
 }
 const SAMPLE_RECIPIENT = { name: "Juan Dela Cruz", loans: ["Credit-To-Cash (20K)"], loanIds: [] };
 
@@ -1376,7 +1380,7 @@ async function previewAnnouncement(d: any) {
     if (p.error) return { success: false, msg: p.error };
     const cfg = await getConfig();
     const sample = (await borrowerAudience(p.kind))[0] || SAMPLE_RECIPIENT;
-    const mail = (require("./email-templates") as typeof import("./email-templates")).announcementEmail(cfg, { name: sample.name, loans: sample.loans, subject: p.subject!, message: p.message!, button: p.button });
+    const mail = (require("./email-templates") as typeof import("./email-templates")).announcementEmail(cfg, { name: sample.name, loans: sample.loans, subject: p.subject!, message: p.message!, button: p.button, image: p.image });
     return { success: true, subject: mail.subject, html: mail.html };
   } catch (e) { return { success: false, msg: e.message }; }
 }
@@ -1387,7 +1391,7 @@ async function sendAnnouncement(d: any) {
     if (p.error) return { success: false, msg: p.error };
     const cfg = await getConfig();
     const tpl = (require("./email-templates") as typeof import("./email-templates"));
-    const build = (e: any) => tpl.announcementEmail(cfg, { name: e.name, loans: e.loans, subject: p.subject!, message: p.message!, button: p.button });
+    const build = (e: any) => tpl.announcementEmail(cfg, { name: e.name, loans: e.loans, subject: p.subject!, message: p.message!, button: p.button, image: p.image });
     if (d.testTo) return await sendTestAnnouncement(d.testTo, build((await borrowerAudience(p.kind))[0] || SAMPLE_RECIPIENT));
     const audience = await borrowerAudience(p.kind);
     if (!audience.length) return { success: false, msg: "Nobody matches that audience right now." };
