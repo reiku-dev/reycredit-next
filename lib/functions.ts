@@ -406,8 +406,176 @@ async function getBorrowerPersonalDetails(email: string) {
   const bankId = data.loans?.[0]?.bank_id;
   return {
     success: true, name: data.name, email: data.email, address: data.address || "",
-    validId: data.valid_id || "", contactNumber: data.contact || "", bank: bankId ? (banksById.get(bankId)?.name || "") : "",
+    validId: data.valid_id || "", contactNumber: data.contact || "", ccEmail: data.cc_email || "", bank: bankId ? (banksById.get(bankId)?.name || "") : "",
   };
+}
+
+/* ---------------- profile change requests ----------------
+ * A borrower can ask to change the details on their profile. Nothing changes until the admin approves.
+ * Only the fields below can be requested (never the sign-in email), and every value is checked again
+ * when the request is approved. Table: profile_requests (profile-requests.sql).
+ */
+const PROFILE_FIELDS: Record<string, { label: string; col: string; max: number; required?: boolean; kind?: "phone" | "email" }> = {
+  name:          { label: "Full name",       col: "name",     max: 120, required: true },
+  contactNumber: { label: "Contact number",  col: "contact",  max: 40,  kind: "phone" },
+  address:       { label: "Address",         col: "address",  max: 250 },
+  validId:       { label: "Valid ID number", col: "valid_id", max: 80 },
+  ccEmail:       { label: "CC email",        col: "cc_email", max: 200, kind: "email" },
+};
+const PROFILE_TABLE_MSG = "Profile requests are not set up yet. Run profile-requests.sql in Supabase.";
+const isMissingProfileTable = (e: any) => /profile_requests|relation|does not exist|schema cache/i.test(String(e?.message || e || ""));
+
+/** Trim, collapse spaces and validate one profile value. Returns the clean value or an error message. */
+function cleanProfileValue(key: string, raw: any): { ok: true; value: string } | { ok: false; msg: string } {
+  const f = PROFILE_FIELDS[key];
+  if (!f) return { ok: false, msg: "That detail can't be changed here." };
+  const value = String(raw == null ? "" : raw).replace(/\s+/g, " ").trim();
+  if (f.required && !value) return { ok: false, msg: `${f.label} can't be empty.` };
+  if (value.length > f.max) return { ok: false, msg: `${f.label} is too long (max ${f.max} characters).` };
+  if (f.kind === "phone" && value && !/^[0-9+()\-\s]{6,40}$/.test(value)) return { ok: false, msg: "Enter a valid contact number." };
+  if (f.kind === "email" && value && !/^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/.test(value)) return { ok: false, msg: "Enter a valid CC email address." };
+  return { ok: true, value };
+}
+const borrowerProfileValue = (b: any, key: string) => String(b?.[PROFILE_FIELDS[key].col] ?? "").replace(/\s+/g, " ").trim();
+const profileRows = (changes: Record<string, { from?: string; to: string }>) =>
+  Object.keys(changes).filter((k) => PROFILE_FIELDS[k]).map((k) => ({ key: k, label: PROFILE_FIELDS[k].label, from: changes[k].from || "", to: changes[k].to || "" }));
+const shapeProfileRequest = (r: any) => ({
+  id: r.id, status: r.status as "pending" | "approved" | "declined" | "cancelled", note: r.note || "",
+  createdAt: r.created_at, decidedAt: r.decided_at || null, email: r.email,
+  changes: profileRows(r.changes || {}),
+});
+
+async function getProfileRequests(email: string) {
+  try {
+    const { data, error } = await db().from("profile_requests").select("*").eq("email", norm(email)).order("created_at", { ascending: false }).limit(10);
+    if (error) return isMissingProfileTable(error) ? { success: true, enabled: false, pending: null, recent: [] as ReturnType<typeof shapeProfileRequest>[] } : { success: false, msg: error.message };
+    const all = (data || []).map(shapeProfileRequest);
+    return { success: true, enabled: true, pending: all.find((r) => r.status === "pending") || null, recent: all.filter((r) => r.status !== "pending").slice(0, 3) };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+async function submitProfileRequest(email: string, changes: Record<string, any>) {
+  try {
+    if (!changes || typeof changes !== "object" || Array.isArray(changes)) return { success: false, msg: "Nothing to send." };
+    const { data: b } = await db().from("borrowers").select("*").eq("email", norm(email)).maybeSingle();
+    if (!b) return { success: false, msg: "Borrower not found." };
+    const diff: Record<string, { from: string; to: string }> = {};
+    for (const key of Object.keys(changes)) {
+      const c = cleanProfileValue(key, changes[key]);
+      if (!c.ok) return { success: false, msg: c.msg };
+      const from = borrowerProfileValue(b, key);
+      if (c.value !== from) diff[key] = { from, to: c.value };
+    }
+    if (!Object.keys(diff).length) return { success: false, msg: "You haven't changed anything." };
+
+    const { data: open, error: oErr } = await db().from("profile_requests").select("id").eq("borrower_id", b.id).eq("status", "pending").maybeSingle();
+    if (oErr) return isMissingProfileTable(oErr) ? { success: false, msg: PROFILE_TABLE_MSG } : { success: false, msg: oErr.message };
+    if (open) return { success: false, msg: "You already have a request waiting for approval. Cancel it first to send a new one." };
+
+    const { error } = await db().from("profile_requests").insert({ borrower_id: b.id, email: norm(b.email), changes: diff, status: "pending" });
+    if (error) return isMissingProfileTable(error) ? { success: false, msg: PROFILE_TABLE_MSG } : { success: false, msg: error.message };
+
+    // Tell the lender. A failed email never blocks the request itself.
+    try {
+      const { sendMail } = (require("./mailer") as typeof import("./mailer"));
+      const templates = (require("./email-templates") as typeof import("./email-templates"));
+      const cfg = await getConfig();
+      if (cfg.SUPPORT_EMAIL && !/example\.com$/i.test(cfg.SUPPORT_EMAIL)) {
+        const mail = templates.profileRequestEmail(cfg, { name: b.name, email: b.email, rows: profileRows(diff) });
+        const res = await sendMail({ to: cfg.SUPPORT_EMAIL, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
+        await logEmail({ borrowerName: b.name, to: cfg.SUPPORT_EMAIL, type: "profile", subject: mail.subject, result: res, html: mail.html });
+      }
+    } catch (e) { /* the request is saved either way */ }
+    return { success: true };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+async function cancelProfileRequest(email: string, id: number) {
+  try {
+    const { data, error } = await db().from("profile_requests").update({ status: "cancelled", decided_at: new Date().toISOString() })
+      .eq("id", Number(id)).eq("email", norm(email)).eq("status", "pending").select("id");
+    if (error) return isMissingProfileTable(error) ? { success: false, msg: PROFILE_TABLE_MSG } : { success: false, msg: error.message };
+    if (!data || !data.length) return { success: false, msg: "That request is no longer waiting." };
+    return { success: true };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/** Admin: waiting requests (with the borrower's current values, so a stale one is visible) and recent decisions. */
+async function listProfileRequests() {
+  try {
+    const { data, error } = await db().from("profile_requests").select("*").order("created_at", { ascending: false }).limit(60);
+    if (error) return isMissingProfileTable(error) ? { success: true, enabled: false, pending: [], recent: [] } : { success: false, msg: error.message };
+    const rows = data || [];
+    const ids = Array.from(new Set(rows.map((r: any) => r.borrower_id)));
+    const { data: bs } = ids.length ? await db().from("borrowers").select("*").in("id", ids) : { data: [] as any[] };
+    const byId = new Map((bs || []).map((x: any) => [x.id, x]));
+    const shape = (r: any) => {
+      const b: any = byId.get(r.borrower_id);
+      const base = shapeProfileRequest(r);
+      return {
+        ...base, borrowerName: b?.name || "(removed)",
+        changes: base.changes.map((c) => ({ ...c, stale: !!b && borrowerProfileValue(b, c.key) !== c.from, sensitive: c.key === "ccEmail" })),
+      };
+    };
+    const all = rows.map(shape);
+    return { success: true, enabled: true, pending: all.filter((r) => r.status === "pending").reverse(), recent: all.filter((r) => r.status !== "pending").slice(0, 15) };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+async function countProfileRequests() {
+  try {
+    const { count, error } = await db().from("profile_requests").select("id", { count: "exact", head: true }).eq("status", "pending");
+    if (error) return { success: true, count: 0 };
+    return { success: true, count: count || 0 };
+  } catch (e) { return { success: true, count: 0 }; }
+}
+
+async function decideProfileRequest(id: number, approve: boolean, note?: string) {
+  try {
+    const { data: r, error } = await db().from("profile_requests").select("*").eq("id", Number(id)).maybeSingle();
+    if (error) return isMissingProfileTable(error) ? { success: false, msg: PROFILE_TABLE_MSG } : { success: false, msg: error.message };
+    if (!r) return { success: false, msg: "Request not found." };
+    if (r.status !== "pending") return { success: false, msg: `That request was already ${r.status}.` };
+    const { data: b } = await db().from("borrowers").select("*").eq("id", r.borrower_id).maybeSingle();
+    if (!b) return { success: false, msg: "The borrower no longer exists." };
+    const cleanNote = String(note || "").trim().slice(0, 500);
+
+    // Claim the request first so a double click can't apply it twice.
+    const { data: claimed, error: cErr } = await db().from("profile_requests")
+      .update({ status: approve ? "approved" : "declined", note: cleanNote, decided_at: new Date().toISOString() })
+      .eq("id", r.id).eq("status", "pending").select("id");
+    if (cErr) return { success: false, msg: cErr.message };
+    if (!claimed || !claimed.length) return { success: false, msg: "That request was just decided." };
+
+    if (approve) {
+      const patch: Record<string, string> = {};
+      for (const key of Object.keys(r.changes || {})) {
+        const c = cleanProfileValue(key, r.changes[key]?.to);
+        if (!c.ok) { await db().from("profile_requests").update({ status: "pending", note: "", decided_at: null }).eq("id", r.id); return { success: false, msg: c.msg }; }
+        patch[PROFILE_FIELDS[key].col] = c.value;
+      }
+      const { error: uErr } = await db().from("borrowers").update(patch).eq("id", b.id);
+      if (uErr) { await db().from("profile_requests").update({ status: "pending", note: "", decided_at: null }).eq("id", r.id); return { success: false, msg: uErr.message }; }
+    }
+
+    // Tell the borrower (email to the address that's now on file, plus a push).
+    try {
+      const { sendMail } = (require("./mailer") as typeof import("./mailer"));
+      const templates = (require("./email-templates") as typeof import("./email-templates"));
+      const cfg = await getConfig();
+      const rows = profileRows(r.changes || {});
+      const mail = templates.profileDecisionEmail(cfg, { name: approve ? (r.changes?.name?.to || b.name) : b.name, approved: !!approve, rows, note: cleanNote });
+      const ccNow = approve && r.changes?.ccEmail ? r.changes.ccEmail.to : b.cc_email;
+      const res = await sendMail({ to: b.email, cc: ccNow || undefined, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
+      await logEmail({ borrowerName: b.name, to: b.email, cc: ccNow, type: "profile", subject: mail.subject, result: res, html: mail.html });
+      await notifyBorrower(b.email, {
+        kind: "profile", tag: `profile-${r.id}`,
+        title: approve ? "Your profile was updated" : "Your profile change was not approved",
+        body: approve ? "The details you asked to change are now on your account." : (cleanNote || "Your details stay as they were. Open the portal for more."),
+      });
+    } catch (e) { /* the decision is saved either way */ }
+    return { success: true };
+  } catch (e) { return { success: false, msg: e.message }; }
 }
 
 async function getPortalInfo() {
@@ -1580,6 +1748,7 @@ export {
   sendWelcomeEmail, sendNewLoanNotification, sendMonthlyStatement, sendDueDateReminder,
   runDueReminders, runMonthlyStatements,
   getPushStatus, savePushSubscription, removePushSubscription, sendTestPush,
+  getProfileRequests, submitProfileRequest, cancelProfileRequest, listProfileRequests, countProfileRequests, decideProfileRequest,
   getLateFeeNoticeInfo, previewLateFeeNotice, sendLateFeeNotice,
   getAnnouncementAudience, previewAnnouncement, sendAnnouncement,
 };

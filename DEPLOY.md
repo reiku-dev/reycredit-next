@@ -133,3 +133,13 @@ Borrowers can get a message on their phone for statements, due dates, new loans,
 4. Keep those keys forever. If they change, borrowers must turn notifications on again.
 
 Until step 3 is done nothing changes: the notifications card stays hidden in the portal.
+
+## Profile change requests (one-time SQL)
+
+Borrowers can ask to change their name, contact number, address, valid ID or CC email from **Profile** in their portal.
+You approve or decline under **Requests** in the admin (a number badge shows how many are waiting).
+
+1. Run `profile-requests.sql` in the Supabase SQL editor (it is also inside `run-in-supabase.sql`).
+2. New requests are emailed to your Support email (Settings). Approving or declining emails and pushes the borrower.
+
+Until the SQL is run, the Profile tab stays read-only and the Requests page says what to run. The sign-in email can't be changed this way.

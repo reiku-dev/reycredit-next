@@ -19,7 +19,7 @@ export interface PushPayload {
   url?: string;
   /** Notifications with the same tag replace each other instead of piling up. */
   tag?: string;
-  kind?: "statement" | "reminder" | "new_loan" | "payment" | "waiver" | "announcement" | "test";
+  kind?: "statement" | "reminder" | "new_loan" | "payment" | "waiver" | "announcement" | "profile" | "test";
 }
 
 export interface BrowserSubscription {

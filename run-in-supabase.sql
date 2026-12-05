@@ -103,3 +103,21 @@ create table if not exists push_subscriptions (
 );
 create index if not exists push_subscriptions_email_idx on push_subscriptions (email);
 alter table push_subscriptions enable row level security;
+
+-- ============================================================
+-- profile-requests: borrowers ask to change their profile, admin approves
+-- ============================================================
+create table if not exists profile_requests (
+  id           bigserial primary key,
+  borrower_id  bigint not null references borrowers(id) on delete cascade,
+  email        text not null,
+  changes      jsonb not null,
+  status       text not null default 'pending' check (status in ('pending','approved','declined','cancelled')),
+  note         text default '',
+  created_at   timestamptz not null default now(),
+  decided_at   timestamptz
+);
+create index if not exists profile_requests_email_idx on profile_requests (email, created_at desc);
+create index if not exists profile_requests_status_idx on profile_requests (status);
+create unique index if not exists profile_requests_one_pending on profile_requests (borrower_id) where status = 'pending';
+alter table profile_requests enable row level security;

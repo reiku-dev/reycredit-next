@@ -290,4 +290,28 @@ function pictureUrl(cfg: Config, image?: string): string {
   return "";
 }
 
-export { announcementEmail, lateFeeNoticeEmail, resetPinEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };
+type ChangeRow = { label: string; from?: string; to: string };
+const changeRows = (rows: ChangeRow[], withFrom: boolean) => table(rows.map((r) =>
+  row(escHtml(r.label), withFrom && r.from ? `<span style="color:${MUTED};font-weight:400;text-decoration:line-through;">${escHtml(r.from)}</span><br>${escHtml(r.to || "(blank)")}` : escHtml(r.to || "(blank)"))).join(""));
+
+/** Sent to the lender when a borrower asks to change their profile. */
+function profileRequestEmail(cfg: Config, { name, email, rows }: { name: string; email: string; rows: ChangeRow[] }) {
+  const body = title("Profile change request")
+    + text(`${escHtml(name)} (${escHtml(email)}) asked to update their details. Open Requests in the admin to approve or decline.`)
+    + panel("Requested changes", changeRows(rows, true));
+  return { subject: `Profile change request \u2014 ${name}`, html: shell(cfg, "Profile request", body, "Sent because a borrower asked to change their profile.") };
+}
+
+/** Sent to the borrower once the lender approves or declines the request. */
+function profileDecisionEmail(cfg: Config, { name, approved, rows, note }: { name: string; approved: boolean; rows: ChangeRow[]; note?: string }) {
+  const body = title(approved ? "Your profile was updated" : "Your profile change was not approved")
+    + text(approved
+      ? `Hi ${escHtml(name)}, we approved your request. These details are now on your account.`
+      : `Hi ${escHtml(name)}, we could not approve your request, so your details stay as they were.`)
+    + panel(approved ? "Updated details" : "What you asked for", changeRows(rows, false))
+    + (note ? notice(`<strong>Note from us:</strong> ${escHtml(note).replace(/\n/g, "<br>")}`) : "")
+    + button(cfg, "Open my portal") + support(cfg);
+  return { subject: approved ? "Your profile details were updated" : "About your profile change request", html: shell(cfg, "Profile", body, "Sent because you asked to change your profile.") };
+}
+
+export { profileRequestEmail, profileDecisionEmail, announcementEmail, lateFeeNoticeEmail, resetPinEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };

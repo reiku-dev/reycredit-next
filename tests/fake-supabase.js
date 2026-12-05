@@ -10,6 +10,7 @@ function makeFakeDb(tables) {
     let payload = null;
     let countMode = null;
     let limitN = null;
+    let orderBy = null;
 
     function apply(rowsIn) {
       let out = rowsIn;
@@ -28,6 +29,15 @@ function makeFakeDb(tables) {
       return o;
     }
 
+    // Rows that lack the column (or tie) keep their insertion order, so tests that never set it are unaffected.
+    function sortRows(list, o) {
+      return list.map((r, i) => [r, i]).sort((a, b) => {
+        const x = a[0][o.col], y = b[0][o.col];
+        if (x === undefined || y === undefined || x === y) return a[1] - b[1];
+        return (x < y ? -1 : 1) * (o.asc ? 1 : -1);
+      }).map((p) => p[0]);
+    }
+
     const api = {
       select(cols, opts) {
         selectCols = cols;
@@ -40,7 +50,7 @@ function makeFakeDb(tables) {
       ilike(col, val) { filters.push({ op: "ilike", col, val }); return api; },
       in(col, val) { filters.push({ op: "in", col, val }); return api; },
       gte(col, val) { filters.push({ op: "gte", col, val }); return api; },
-      order() { return api; },
+      order(col, opts) { orderBy = { col, asc: !(opts && opts.ascending === false) }; return api; },
       limit(n) { limitN = n; return api; },
       insert(obj) { mode = "insert"; payload = obj; return api; },
       update(obj) { mode = "update"; payload = obj; return api; },
@@ -66,7 +76,7 @@ function makeFakeDb(tables) {
           const items = Array.isArray(payload) ? payload : [payload];
           const inserted = items.map((p) => {
             const id = (rows.reduce((m, r) => Math.max(m, r.id || 0), 0)) + 1;
-            const row = { id, ...(name === "email_log" ? { created_at: new Date().toISOString() } : {}), ...p };
+            const row = { id, ...(name === "email_log" ? { created_at: new Date().toISOString() } : {}), ...(name === "profile_requests" ? { created_at: new Date(Date.now() + id).toISOString() } : {}), ...p };
             rows.push(row);
             return row;
           });
@@ -91,6 +101,7 @@ function makeFakeDb(tables) {
           return resolve({ data: payload, error: null });
         }
         let out = apply(rows).map(hydrate);
+        if (orderBy) out = sortRows(out, orderBy);
         if (limitN != null) out = out.slice(0, limitN);
         return resolve({ data: out, error: null, count: countMode ? out.length : undefined });
       },

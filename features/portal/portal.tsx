@@ -5,11 +5,12 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { toast } from "sonner";
-import { CalendarClock, Clock, KeyRound, LogOut, Mail, MapPin, Phone, Receipt, Wallet } from "lucide-react";
+import { CalendarClock, Clock, CreditCard, KeyRound, LifeBuoy, LogOut, Mail, MapPin, Phone, Receipt, UserRound, Wallet } from "lucide-react";
 import type { LoanDetail } from "@/lib/functions";
 import { Brand } from "@/components/app/brand";
 import { InstallPrompt } from "@/components/app/install-prompt";
 import { NotificationsBell, NotificationsPrompt } from "@/features/portal/notifications";
+import { ProfileSection, useProfileRequests } from "@/features/portal/profile";
 import { Avatar, CardSkeleton, CopyButton, EmptyState, ErrorState, Field, KeyValue, Money, SectionCard, StatusBadge, ThemeToggle, Tile } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
 import { Alert } from "@/components/ui/alert";
@@ -22,7 +23,34 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { isClosed, money, plural, progressOf } from "@/lib/client/format";
 import { usePortalInfo } from "@/lib/client/queries";
+import { cn } from "@/lib/client/utils";
 import { rpc, rpcRead } from "@/lib/client/rpc";
+
+type TabKey = "loans" | "how-to-pay" | "help" | "profile";
+const TABS: { key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { key: "loans", label: "Loans", icon: Wallet },
+  { key: "how-to-pay", label: "How to pay", icon: CreditCard },
+  { key: "help", label: "Help", icon: LifeBuoy },
+  { key: "profile", label: "Profile", icon: UserRound },
+];
+const tabFromHash = (h: string): TabKey => (TABS.find((t) => t.key === h.replace(/^#/, ""))?.key ?? "loans");
+
+/** The open section lives in the address (#profile), so it survives a refresh and can be linked to. */
+function useHashTab(): [TabKey, (k: TabKey) => void] {
+  const [tab, setTab] = React.useState<TabKey>("loans");
+  React.useEffect(() => {
+    const read = () => setTab(tabFromHash(window.location.hash));
+    read();
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
+  const go = React.useCallback((k: TabKey) => {
+    setTab(k);
+    window.history.replaceState(null, "", k === "loans" ? window.location.pathname : `#${k}`);
+    window.scrollTo({ top: 0 });
+  }, []);
+  return [tab, go];
+}
 
 export function Portal() {
   const session = useSession();
@@ -30,10 +58,11 @@ export function Portal() {
   const { data: info } = usePortalInfo();
   const loans = useQuery({ queryKey: ["portalLoans", session.email], queryFn: async () => (await rpc("getBorrowerData", session.email)) as LoanDetail[] });
   const profile = useQuery({ queryKey: ["profile", session.email], queryFn: () => rpcRead("getBorrowerPersonalDetails", session.email) });
+  const requests = useProfileRequests(session.email);
   const [pw, setPw] = React.useState(false);
+  const [tab, go] = useHashTab();
 
   const name = profile.data?.name || session.email.split("@")[0];
-  const totalBalance = (loans.data ?? []).reduce((a, l) => a + (l.balance > 0 ? l.balance : 0), 0);
 
   return (
     <div className="min-h-dvh">
@@ -51,6 +80,29 @@ export function Portal() {
             </Button>
           </div>
         </div>
+        <nav aria-label="Portal sections" className="border-t">
+          <div className="mx-auto flex max-w-4xl gap-1 overflow-x-auto px-3 py-1.5">
+            {TABS.map((t) => {
+              const on = tab === t.key;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  data-testid={`nav-${t.key}`}
+                  aria-current={on ? "page" : undefined}
+                  onClick={() => go(t.key)}
+                  className={cn(
+                    "relative inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-4",
+                    on ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <t.icon /> {t.label}
+                  {t.key === "profile" && requests.data?.pending ? <span className="size-1.5 rounded-full bg-warning" aria-label="Request waiting for approval" /> : null}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       </header>
 
       <main className="page-enter mx-auto max-w-4xl space-y-5 px-4 py-6 sm:py-8">
@@ -60,34 +112,80 @@ export function Portal() {
             <p className="text-sm text-muted-foreground">Welcome back</p>
             <h1 className="truncate text-2xl font-semibold tracking-tight">{name}</h1>
           </div>
-          {loans.data && loans.data.length > 1 ? (
-            <div className="ml-auto hidden text-right sm:block">
-              <p className="text-xs text-muted-foreground">Total balance</p>
-              <Money value={totalBalance} className="text-lg font-semibold" />
-            </div>
-          ) : null}
         </div>
 
-        <InstallPrompt />
-        <NotificationsPrompt />
+        {tab === "loans" ? (<><InstallPrompt /><NotificationsPrompt /></>) : null}
 
-        {loans.isLoading ? (
-          <CardSkeleton rows={5} />
-        ) : loans.error ? (
-          <SectionCard><ErrorState error={loans.error} onRetry={() => void loans.refetch()} /></SectionCard>
-        ) : !loans.data?.length ? (
-          <SectionCard><EmptyState icon={Wallet} title="No loans found" text="Once a loan is set up for you, it appears here." /></SectionCard>
-        ) : (
-          loans.data.map((l) => <LoanCard key={l.rowIndex} loan={l} email={session.email} />)
-        )}
+        {tab === "loans" ? (
+          loans.isLoading ? (
+            <CardSkeleton rows={5} />
+          ) : loans.error ? (
+            <SectionCard><ErrorState error={loans.error} onRetry={() => void loans.refetch()} /></SectionCard>
+          ) : !loans.data?.length ? (
+            <SectionCard><EmptyState icon={Wallet} title="No loans found" text="Once a loan is set up for you, it appears here." /></SectionCard>
+          ) : (
+            <LoansSection loans={loans.data} email={session.email} />
+          )
+        ) : null}
+        {tab === "how-to-pay" ? <HowToPay /> : null}
+        {tab === "help" ? <Support /> : null}
+        {tab === "profile" ? <ProfileSection email={session.email} /> : null}
 
-        <HowToPay />
-        <Support />
         <p className="pb-4 text-center text-xs text-muted-foreground">© 2026 {info?.lenderName && info.lenderName !== "Your Name" ? info.lenderName : "Rey Flores Pedrabuena"}. All rights reserved.</p>
       </main>
 
       <PasswordDialog open={pw} onOpenChange={setPw} email={session.email} />
     </div>
+  );
+}
+
+/** Everything the borrower still owes, across all active loans, then the loans split into Active and Closed. */
+function LoansSection({ loans, email }: { loans: LoanDetail[]; email: string }) {
+  const active = loans.filter((l) => !isClosed(l.status));
+  const closed = loans.filter((l) => isClosed(l.status));
+  const [picked, setPicked] = React.useState<"active" | "closed" | null>(null);
+  const tab = picked ?? (active.length || !closed.length ? "active" : "closed");
+  const outstanding = active.reduce((a, l) => a + Math.max(0, l.balance), 0);
+  const overdue = active.reduce((a, l) => a + Math.max(0, l.arrears), 0);
+  const paid = loans.reduce((a, l) => a + Math.max(0, l.amountPaid), 0);
+
+  return (
+    <>
+      <SectionCard title="Your account" description={active.length ? `Totals across your ${plural(active.length, "active loan")}` : "You have no active loans"} contentClassName="space-y-4">
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Tile label="Total outstanding" value={<span data-testid="total-outstanding"><Money value={outstanding} /></span>} tone={outstanding > 0 ? "primary" : "success"} hint={outstanding > 0 ? "what you still owe, all loans" : "all paid, thank you"} className="sm:col-span-1" />
+          <Tile label="Overdue" value={<span data-testid="total-overdue"><Money value={overdue} /></span>} tone={overdue > 0 ? "danger" : undefined} hint={overdue > 0 ? "please pay as soon as you can" : "nothing overdue"} />
+          <Tile label="Paid so far" value={<Money value={paid} />} tone="success" hint="all loans, including closed" />
+        </div>
+        {active.length > 1 ? (
+          <ul className="divide-y rounded-lg border text-sm" aria-label="Balance per active loan">
+            {active.map((l) => (
+              <li key={l.rowIndex} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <span className="min-w-0 truncate">{l.loanName}</span>
+                <Money value={l.balance} className="font-medium" />
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </SectionCard>
+
+      <Tabs value={tab} onValueChange={(v) => setPicked(v as "active" | "closed")}>
+        <TabsList>
+          <TabsTrigger value="active" data-testid="loans-active-tab">Active loans ({active.length})</TabsTrigger>
+          <TabsTrigger value="closed" data-testid="loans-closed-tab">Closed loans ({closed.length})</TabsTrigger>
+        </TabsList>
+        <TabsContent value="active" className="space-y-5">
+          {active.length ? active.map((l) => <LoanCard key={l.rowIndex} loan={l} email={email} />) : (
+            <SectionCard><EmptyState icon={Wallet} title="No active loans" text={closed.length ? "Your finished loans are under Closed loans." : "Once a loan is set up for you, it appears here."} /></SectionCard>
+          )}
+        </TabsContent>
+        <TabsContent value="closed" className="space-y-5">
+          {closed.length ? closed.map((l) => <LoanCard key={l.rowIndex} loan={l} email={email} />) : (
+            <SectionCard><EmptyState icon={Receipt} title="No closed loans yet" text="A loan moves here once it is fully paid." /></SectionCard>
+          )}
+        </TabsContent>
+      </Tabs>
+    </>
   );
 }
 
@@ -231,7 +329,7 @@ function HowToPay() {
     { name: "BPI", value: data?.bpi },
     { name: "MariBank", value: data?.maribank },
   ].filter((m) => m.value && !/X{4,}/i.test(m.value));
-  if (!methods.length) return null;
+  if (!methods.length) return <SectionCard title="How to pay"><EmptyState icon={CreditCard} title="Payment details coming soon" text="Please contact us and we will tell you where to send your payment." /></SectionCard>;
   return (
     <SectionCard title="How to pay" description="Send your payment, then keep the reference number. We record it and email you a receipt.">
       <ul className="divide-y rounded-lg border">
@@ -259,7 +357,7 @@ function Support() {
     { icon: Clock, label: data.hours, href: "" },
     { icon: MapPin, label: data.address && !/^Your /.test(data.address) ? data.address : "", href: "" },
   ].filter((r) => r.label);
-  if (!rows.length) return null;
+  if (!rows.length) return <SectionCard title="Need help?"><EmptyState icon={LifeBuoy} title="Contact details coming soon" text="We will add how to reach us here." /></SectionCard>;
   return (
     <SectionCard title="Need help?" description="Questions about a bill or a payment? Reach us here.">
       <ul className="space-y-2.5 text-sm">

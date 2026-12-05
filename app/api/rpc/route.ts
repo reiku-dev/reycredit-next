@@ -28,6 +28,7 @@ const BORROWER_FNS = new Set([
   "getBorrowerData", "getBorrowerPersonalDetails", "getPortalInfo",
   "getBillingScheduleByEmail", "changeUserPassword",
   "getPushStatus", "savePushSubscription", "removePushSubscription", "sendTestPush",
+  "getProfileRequests", "submitProfileRequest", "cancelProfileRequest",
 ]);
 
 export async function POST(req: any) {

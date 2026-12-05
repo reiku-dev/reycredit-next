@@ -2,12 +2,14 @@
 import * as React from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
   BookUser,
   ChevronsUpDown,
   CreditCard,
   Gauge,
+  UserCog,
   LayoutDashboard,
   LogOut,
   Mail,
@@ -25,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/client/utils";
+import { rpc } from "@/lib/client/rpc";
 
 interface NavItem {
   href: string;
@@ -53,6 +56,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
   {
     label: "System",
     items: [
+      { href: "/admin/requests", label: "Requests", icon: UserCog },
       { href: "/admin/emails", label: "Email log", icon: Mail },
       { href: "/admin/settings", label: "Settings", icon: Settings },
     ],
@@ -70,8 +74,18 @@ function pageTitle(pathname: string): string {
   return "Admin";
 }
 
+/** Borrower profile requests waiting for a decision (shown as a badge next to "Requests"). */
+export function usePendingRequests() {
+  return useQuery({
+    queryKey: ["profileRequestsCount"],
+    queryFn: async () => ((await rpc("countProfileRequests")) as { count: number }).count,
+    refetchInterval: 60_000, refetchOnWindowFocus: true, staleTime: 15_000,
+  });
+}
+
 function SidebarNav({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
+  const pending = usePendingRequests().data ?? 0;
   return (
     <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-4 scroll-thin" aria-label="Main">
       {NAV.map((group) => (
@@ -93,7 +107,9 @@ function SidebarNav({ onNavigate }: { onNavigate?: () => void }) {
                   >
                     <item.icon className={cn("size-4 shrink-0", active ? "text-white" : "text-sidebar-muted group-hover:text-sidebar-foreground")} />
                     {item.label}
-                    {active ? <span className="ml-auto size-1.5 rounded-full bg-[hsl(221_90%_68%)]" /> : null}
+                    {item.href === "/admin/requests" && pending > 0 ? (
+                      <span data-testid="requests-badge" aria-label={`${pending} waiting`} className="ml-auto grid min-w-5 place-items-center rounded-full bg-warning px-1.5 text-[11px] font-semibold leading-5 text-white">{pending}</span>
+                    ) : active ? <span className="ml-auto size-1.5 rounded-full bg-[hsl(221_90%_68%)]" /> : null}
                   </Link>
                 </li>
               );

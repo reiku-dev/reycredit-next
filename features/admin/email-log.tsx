@@ -15,7 +15,7 @@ import { rpcRead } from "@/lib/client/rpc";
 
 const TYPE_LABEL: Record<string, string> = {
   receipt: "Receipt", statement: "Statement", reminder: "Reminder", welcome: "Welcome", new_loan: "New loan",
-  reset_pin: "PIN reset", announcement: "Announcement", late_fee_notice: "Late fee notice", due_today: "Due today",
+  reset_pin: "PIN reset", announcement: "Announcement", late_fee_notice: "Late fee notice", due_today: "Due today", profile: "Profile",
 };
 const label = (t: string) => TYPE_LABEL[t] || t.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 
