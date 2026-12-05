@@ -9,7 +9,7 @@ import { CalendarClock, Clock, KeyRound, LogOut, Mail, MapPin, Phone, Receipt, W
 import type { LoanDetail } from "@/lib/functions";
 import { Brand } from "@/components/app/brand";
 import { InstallPrompt } from "@/components/app/install-prompt";
-import { NotificationsCard } from "@/features/portal/notifications";
+import { NotificationsBell } from "@/features/portal/notifications";
 import { Avatar, CardSkeleton, CopyButton, EmptyState, ErrorState, Field, KeyValue, Money, SectionCard, StatusBadge, ThemeToggle, Tile } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
 import { Alert } from "@/components/ui/alert";
@@ -41,6 +41,7 @@ export function Portal() {
         <div className="mx-auto flex h-14 max-w-4xl items-center gap-2 px-4">
           <Brand />
           <div className="ml-auto flex items-center gap-1">
+            <NotificationsBell />
             <ThemeToggle />
             <Button variant="ghost" size="sm" onClick={() => setPw(true)}>
               <KeyRound /> <span className="hidden sm:inline">Password</span>
@@ -68,7 +69,6 @@ export function Portal() {
         </div>
 
         <InstallPrompt />
-        <NotificationsCard />
 
         {loans.isLoading ? (
           <CardSkeleton rows={5} />

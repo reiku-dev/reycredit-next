@@ -2,8 +2,7 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Bell, Share } from "lucide-react";
-import { SectionCard } from "@/components/app/primitives";
+import { Bell, BellOff, BellRing } from "lucide-react";
 import { useSession } from "@/components/app/session";
 import { Button } from "@/components/ui/button";
 import { rpcRead } from "@/lib/client/rpc";
@@ -38,8 +37,11 @@ async function currentSubscription(): Promise<PushSubscription | null> {
   return reg.pushManager.getSubscription();
 }
 
-/** Borrower's "Notifications" card: turn push on or off for this phone, and send a test. */
-export function NotificationsCard() {
+/**
+ * Bell button for the portal header, next to the theme toggle. Tap it to turn notifications on for this phone,
+ * tap again to turn them off. It stays out of the way when the server has no push keys or the browser can't do push.
+ */
+export function NotificationsBell() {
   const session = useSession();
   const qc = useQueryClient();
   const supported = pushSupported();
@@ -70,7 +72,7 @@ export function NotificationsCard() {
       if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: wanted });
       await rpcRead("savePushSubscription", session.email, sub.toJSON(), navigator.userAgent);
     },
-    onSuccess: () => { toast.success("Notifications are on for this device."); void refresh(); },
+    onSuccess: () => { toast.success("Notifications are on", { description: "You'll get a message here for statements, due dates, payments and new loans." }); void refresh(); },
     onError: (e: Error) => toast.error("Couldn't turn on notifications", { description: e.message }),
   });
 
@@ -82,56 +84,42 @@ export function NotificationsCard() {
         await sub.unsubscribe();
       }
     },
-    onSuccess: () => { toast.success("Notifications are off for this device."); void refresh(); },
+    onSuccess: () => { toast.success("Notifications are off", { description: "Tap the bell to turn them on again." }); void refresh(); },
     onError: (e: Error) => toast.error("Couldn't turn off notifications", { description: e.message }),
-  });
-
-  const test = useMutation({
-    mutationFn: () => rpcRead("sendTestPush", session.email),
-    onSuccess: () => toast.success("Test sent. It should arrive in a moment."),
-    onError: (e: Error) => toast.error("Test failed", { description: e.message }),
   });
 
   // On iPhone, push only works once the site is added to the Home Screen.
   if (!supported) {
-    if (isIos() && !isStandalone()) {
-      return (
-        <SectionCard title="Notifications" description="Get a message on your phone for statements, due dates and payments.">
-          <p className="flex items-start gap-2 text-sm text-muted-foreground">
-            <Share className="mt-0.5 size-4 shrink-0" />
-            On iPhone, first tap Share, then &ldquo;Add to Home Screen&rdquo;, and open Rey Credit from the Home Screen. The option to turn notifications on appears there.
-          </p>
-        </SectionCard>
-      );
-    }
-    return null;
+    if (!(isIos() && !isStandalone())) return null;
+    return (
+      <Button variant="ghost" size="icon" aria-label="Notifications" onClick={() => toast("Turn on notifications", { description: "On iPhone, tap Share, then \u201CAdd to Home Screen\u201D, and open Rey Credit from the Home Screen. The bell works from there." })}>
+        <Bell />
+      </Button>
+    );
   }
   // Not switched on for the site, or still loading: stay out of the way.
   if (status.isLoading || status.error || !status.data?.configured) return null;
 
   const on = status.data.thisDevice && permission === "granted";
-  const busy = turnOn.isPending || turnOff.isPending || test.isPending;
+  const busy = turnOn.isPending || turnOff.isPending;
+  const blocked = permission === "denied" && !on;
 
   return (
-    <SectionCard
-      title="Notifications"
-      description="Get a message on this phone for statements, due dates, payments and new loans, even when the app is closed."
+    <Button
+      variant="ghost"
+      size="icon"
+      disabled={busy}
+      aria-label={on ? "Turn off notifications" : "Turn on notifications"}
+      title={on ? "Notifications are on. Tap to turn off." : "Turn on notifications"}
+      onClick={() => {
+        if (blocked) {
+          toast("Notifications are blocked", { description: "Allow notifications for this site in your browser settings, then tap the bell again." });
+          return;
+        }
+        if (on) turnOff.mutate(); else turnOn.mutate();
+      }}
     >
-      {status.data.problem ? <p className="mb-3 text-sm text-destructive">{status.data.problem}</p> : null}
-      {permission === "denied" && !on ? (
-        <p className="text-sm text-muted-foreground">Notifications are blocked for this site. Allow them in your browser&rsquo;s site settings, then come back and turn them on.</p>
-      ) : on ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="mr-auto text-sm text-muted-foreground">On for this device.</p>
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => test.mutate()}>Send a test</Button>
-          <Button variant="ghost" size="sm" disabled={busy} onClick={() => turnOff.mutate()}>Turn off</Button>
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center gap-3">
-          <Button size="sm" disabled={busy} onClick={() => turnOn.mutate()}><Bell /> Turn on notifications</Button>
-          {status.data.devices > 0 ? <p className="text-xs text-muted-foreground">Already on for {status.data.devices} other device{status.data.devices === 1 ? "" : "s"}.</p> : null}
-        </div>
-      )}
-    </SectionCard>
+      {on ? <BellRing className="text-primary" /> : blocked ? <BellOff /> : <Bell />}
+    </Button>
   );
 }
