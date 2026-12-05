@@ -13,6 +13,11 @@ const bcrypt = require("bcryptjs");
 const { SignJWT } = require("jose");
 const { makeFakeDb } = require("../fake-supabase.js");
 
+// Push is switched on for the browser test (real keys, nothing is ever sent to a push service).
+if (!process.env.VAPID_PUBLIC_KEY) {
+  const k = require("web-push").generateVAPIDKeys();
+  process.env.VAPID_PUBLIC_KEY = k.publicKey; process.env.VAPID_PRIVATE_KEY = k.privateKey;
+}
 process.env.SESSION_SECRET = process.env.SESSION_SECRET || "browser-test-secret-0123456789abcdef";
 
 const tables = {
@@ -42,7 +47,7 @@ const tables = {
     { id: 1, email: "admin@example.com", password_hash: bcrypt.hashSync("admin-pass-1", 10), role: "ADMIN" },
     { id: 2, email: "maria@example.com", password_hash: bcrypt.hashSync("4821", 10), role: "BORROWER" },
   ],
-  email_log: [], login_attempts: [],
+  email_log: [], login_attempts: [], push_subscriptions: [],
   config: [
     { key: "COMPANY_NAME", value: "Rey Credit" }, { key: "PENALTY_RATE", value: "3" }, { key: "SUPPORT_EMAIL", value: "support@reycredit.test" },
     { key: "SUPPORT_PHONE", value: "0917 123 4567" }, { key: "COMPANY_ADDR", value: "Rizal, Philippines" }, { key: "LENDER_NAME", value: "Rey F. Pedrabuena" },

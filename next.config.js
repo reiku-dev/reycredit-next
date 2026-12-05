@@ -4,6 +4,13 @@ module.exports = {
   // Type errors fail the build (run `npm run typecheck` locally); ESLint is not configured for this project.
   eslint: { ignoreDuringBuilds: true },
   poweredByHeader: false,
+  async headers() {
+    // The service worker must always be re-checked, or an updated one (and its push handling) can take days to arrive.
+    return [{ source: "/sw.js", headers: [
+      { key: "Cache-Control", value: "no-cache, no-store, must-revalidate" },
+      { key: "Service-Worker-Allowed", value: "/" },
+    ] }];
+  },
   webpack(config) {
     // lib/assets/signature.local.* is optional and git-ignored (the signature lives in a Vercel env var),
     // so webpack not finding it on a deploy is expected, not a problem.

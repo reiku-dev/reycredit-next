@@ -27,6 +27,7 @@ const PUBLIC_FNS = new Set(["validateLogin", "resetPasswordToDefault"]);
 const BORROWER_FNS = new Set([
   "getBorrowerData", "getBorrowerPersonalDetails", "getPortalInfo",
   "getBillingScheduleByEmail", "changeUserPassword",
+  "getPushStatus", "savePushSubscription", "removePushSubscription", "sendTestPush",
 ]);
 
 export async function POST(req: any) {

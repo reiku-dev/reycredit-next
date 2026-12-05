@@ -7,6 +7,7 @@
 import type { Config, LoanRow, BorrowerRow, LoanWithBorrower, BankInfo, EngineLoan, EnginePayment, PaymentRow, ScheduleRow, MailAttachment } from "./types";
 import { db } from "./supabase";
 import { hashPassword, verifyPassword } from "./auth";
+import { notifyBorrower, pushConfigured, vapidPublicKey, saveSubscription, removeSubscription, subscriptionState, type PushPayload } from "./push";
 import {
   MONTHS, round2, day0, today, fmtDate, peso, monthsBetween,
   buildSchedule, balanceFrom, remainingFrom, nextBillFrom, statusFrom, statusLabel, owedToday,
@@ -696,6 +697,18 @@ async function recordPayment(rowIndex: number, paymentMonth: string, paymentAmou
     } catch (mailErr) { receiptSent = false; mailMsg = mailErr.message; }
 
     const wv = waiver ? waivedFor(fig, payments, receipt, paymentAmount) : null;
+    if (waiver) {
+      if (wv && wv.applied > 0) await notifyBorrower(loanRow.borrowers.email, {
+        kind: "waiver", tag: `waiver-${receipt}`, title: "Charges waived",
+        body: `${peso(wv.applied)} of penalties and late fees on ${loanRow.loan_name} were waived. This is not a payment.`,
+      });
+    } else {
+      await notifyBorrower(loanRow.borrowers.email, {
+        kind: "payment", tag: `payment-${receipt}`,
+        title: fig.balance <= 0 ? "Your loan is fully paid" : "Payment received",
+        body: `${peso(paymentAmount)} for ${paymentMonth} \u00B7 ${loanRow.loan_name}. ` + (fig.balance <= 0 ? "Thank you!" : `Remaining balance ${peso(fig.balance)}.`) + ` Receipt ${receipt}.`,
+      });
+    }
     const staleEmail = await staleEmailFor(rowIndex, paidDate);
     return {
       success: true, receiptNo: receipt, receiptSent, mailMsg, waiver, staleEmail, waived: wv ? wv.applied : 0, waivedUnused: wv ? wv.unused : 0,
@@ -1187,6 +1200,10 @@ async function sendNewLoanNotification(rowIndex: number) {
     const attachments = [{ filename: `Loan Agreement - ${loanRow.borrowers.name} - ${loanRow.loan_name}.pdf`, content: pdf, contentType: "application/pdf" }];
     const res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME, attachments });
     await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "new_loan", subject: html.subject, result: res, html: html.html, attachments });
+    await notifyBorrower(loanRow.borrowers.email, {
+      kind: "new_loan", tag: `new-loan-${rowIndex}`, title: "A new loan was added to your account",
+      body: `${loanRow.loan_name} \u00B7 ${peso(loanRow.principal)} over ${loanRow.terms} months. ${peso(loanRow.monthly_amort)} a month, first due ${next ? next.dueDate : fmtDate(built.firstDue, "MMMM dd, yyyy")}.`,
+    });
     return res.success ? `\u2705 Loan notice sent to ${loanRow.borrowers.name}` : `\u274C ${res.msg}`;
   } catch (e) { return `\u274C ${e.message}`; }
 }
@@ -1218,6 +1235,10 @@ async function sendMonthlyStatement(rowIndex: number) {
     const attachments = [{ filename: `SOA - ${loanRow.borrowers.name} - ${monthLabel}.pdf`, content: pdf, contentType: "application/pdf" }];
     const res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME, attachments });
     await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "statement", subject: html.subject, result: res, html: html.html, attachments });
+    await notifyBorrower(loanRow.borrowers.email, {
+      kind: "statement", tag: `statement-${rowIndex}`, title: "Your statement of account is ready",
+      body: `${loanRow.loan_name} \u00B7 ${monthLabel}: balance ${peso(balance)}.` + (next ? ` Next payment ${peso(next.bill)} due ${next.dueDate}.` : ""),
+    });
     return res.success ? `\u2705 Statement sent to ${loanRow.borrowers.name}` : `\u274C ${res.msg}`;
   } catch (e) { return `\u274C ${e.message}`; }
 }
@@ -1254,6 +1275,11 @@ async function sendDueDateReminder(rowIndex: number) {
     });
     const res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME });
     await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "reminder", subject: html.subject, result: res, html: html.html });
+    await notifyBorrower(loanRow.borrowers.email, {
+      kind: "reminder", tag: `reminder-${rowIndex}`,
+      title: days < 0 ? "Payment overdue" : days === 0 ? "Payment due today" : days === 1 ? "Payment due tomorrow" : `Payment due in ${days} days`,
+      body: `${loanRow.loan_name}: ${peso(amount)} ${days < 0 ? "was due" : "due"} ${dueStr}.`,
+    });
     return res.success ? `\u2705 Reminder sent to ${loanRow.borrowers.name}` : `\u274C ${res.msg}`;
   } catch (e) { return `\u274C ${e.message}`; }
 }
@@ -1287,7 +1313,7 @@ const AUDIENCE_KINDS = ["active", "overdue", "everyone"];
  * announcement with this exact subject is skipped (unless resendAll). Paces itself for Resend's
  * ~2 requests/second and stops before the serverless time limit, reporting how many are left.
  */
-async function broadcast({ audience, build, resendAll }: { audience: any[]; build: (e: any) => { subject: string; html: string }; resendAll?: boolean }) {
+async function broadcast({ audience, build, resendAll, push }: { audience: any[]; build: (e: any) => { subject: string; html: string }; resendAll?: boolean; push?: (e: any) => PushPayload }) {
   const { sendMail } = (require("./mailer") as typeof import("./mailer"));
   const cfg = await getConfig();
   const subject = build(audience[0]).subject;
@@ -1307,6 +1333,7 @@ async function broadcast({ audience, build, resendAll }: { audience: any[]; buil
     const mail = build(e);
     const res = await sendMail({ to: e.email, cc: e.cc || undefined, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
     await logEmail({ loanId: e.loanIds[0], borrowerName: e.name, to: e.email, cc: e.cc, type: "announcement", subject: mail.subject, result: res, html: mail.html });
+    if (push) await notifyBorrower(e.email, push(e));
     if (res.success) sent++; else failures.push({ name: e.name, msg: res.msg });
   }
   return { total: audience.length, sent, skipped, failed: failures.length, remaining: left, failures };
@@ -1364,7 +1391,9 @@ async function sendAnnouncement(d: any) {
     if (d.testTo) return await sendTestAnnouncement(d.testTo, build((await borrowerAudience(p.kind))[0] || SAMPLE_RECIPIENT));
     const audience = await borrowerAudience(p.kind);
     if (!audience.length) return { success: false, msg: "Nobody matches that audience right now." };
-    return { success: true, ...(await broadcast({ audience, build, resendAll: p.resendAll })) };
+    const flat = p.message!.replace(/\s+/g, " ").trim();
+    const push = () => ({ kind: "announcement" as const, tag: "announcement", title: p.subject!, body: flat.length > 160 ? flat.slice(0, 157) + "\u2026" : flat });
+    return { success: true, ...(await broadcast({ audience, build, resendAll: p.resendAll, push })) };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
@@ -1429,7 +1458,44 @@ async function sendLateFeeNotice(d: any) {
       await saveConfig({ LATE_FEE_DEFAULT: String(p.amount) });   // new loans start with the same fee
       applied = ids.length;
     }
-    return { success: true, ...(await broadcast({ audience, build })), appliedToLoans: applied };
+    const push = () => ({ kind: "announcement" as const, tag: "late-fee-notice", title: "Late payment fee notice", body: `A ${peso(p.amount)} late payment fee applies from ${p.effectiveStr}. Please read the email we sent you.` });
+    return { success: true, ...(await broadcast({ audience, build, push })), appliedToLoans: applied };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/* ---------------- push notifications (borrower portal) ---------------- */
+
+/** Whether push is set up on the server, the key the browser needs, and whether this device is already on. */
+async function getPushStatus(email: string, endpoint?: string) {
+  try {
+    if (!pushConfigured()) return { success: true, configured: false, publicKey: "", devices: 0, thisDevice: false, problem: "" };
+    const st = await subscriptionState(email, endpoint);
+    return { success: true, configured: true, publicKey: vapidPublicKey(), devices: st.devices, thisDevice: st.thisDevice, problem: st.ok ? "" : (st.msg || "") };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+async function savePushSubscription(email: string, subscription: any, userAgent?: string) {
+  try {
+    if (!pushConfigured()) return { success: false, msg: "Notifications are not switched on for this site yet." };
+    const r = await saveSubscription(email, subscription, userAgent);
+    return r.ok ? { success: true, msg: "Notifications are on for this device." } : { success: false, msg: r.msg };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+async function removePushSubscription(email: string, endpoint: string) {
+  try {
+    const r = await removeSubscription(email, endpoint);
+    return r.ok ? { success: true, msg: "Notifications are off for this device." } : { success: false, msg: r.msg };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/** A sample notification to the caller's own devices, so they can see it works. */
+async function sendTestPush(email: string) {
+  try {
+    if (!pushConfigured()) return { success: false, msg: "Notifications are not switched on for this site yet." };
+    const r = await notifyBorrower(email, { kind: "test", tag: "test", title: "Notifications are on", body: "You will get a message like this for statements, due dates, payments and new loans." });
+    if (!r.sent) return { success: false, msg: "No device received it. Turn notifications on for this device first." };
+    return { success: true, sent: r.sent, msg: `Sent to ${r.sent} device${r.sent === 1 ? "" : "s"}.` };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
@@ -1509,6 +1575,7 @@ export {
   auditLoanTerms, fixLoanAmortizations, getEmailLog, getEmailLogEntry,
   sendWelcomeEmail, sendNewLoanNotification, sendMonthlyStatement, sendDueDateReminder,
   runDueReminders, runMonthlyStatements,
+  getPushStatus, savePushSubscription, removePushSubscription, sendTestPush,
   getLateFeeNoticeInfo, previewLateFeeNotice, sendLateFeeNotice,
   getAnnouncementAudience, previewAnnouncement, sendAnnouncement,
 };

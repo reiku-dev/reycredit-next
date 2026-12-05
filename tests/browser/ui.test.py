@@ -171,6 +171,54 @@ try:
         check("...and none of it is in the page source either", "bankmonthly" not in raw and "projectednet" not in raw)
         shot(page, "17-portal"); ctx.close()
 
+        # ---- push notifications: the service worker and the borrower's on/off card ----
+        ctx, page = session(borrower_cookie, 430, 900)
+        # Headless Chromium has no push service, so the browser's push API is replaced by a tiny stand-in.
+        ctx.add_init_script("""
+          (() => {
+            // State is kept in sessionStorage so it survives a reload, like a real browser's does.
+            const make = (key) => ({
+              endpoint: "https://push.example.com/send/browser-test-device-0123456789",
+              options: { applicationServerKey: new Uint8Array(JSON.parse(key)).buffer },
+              toJSON() { const b64 = (n) => btoa(String.fromCharCode(...Array.from({ length: n }, (_, i) => 65 + (i % 26)))).replace(/=/g, ""); return { endpoint: this.endpoint, keys: { p256dh: "B" + b64(60), auth: b64(16) } }; },
+              async unsubscribe() { sessionStorage.removeItem("t-sub"); return true; },
+            });
+            Object.defineProperty(Notification, "permission", { get: () => sessionStorage.getItem("t-perm") || "default" });
+            Notification.requestPermission = async () => { sessionStorage.setItem("t-perm", "granted"); return "granted"; };
+            PushManager.prototype.getSubscription = async function () { const k = sessionStorage.getItem("t-sub"); return k ? make(k) : null; };
+            PushManager.prototype.subscribe = async function (opts) {
+              const key = JSON.stringify(Array.from(new Uint8Array(opts.applicationServerKey)));
+              sessionStorage.setItem("t-sub", key);
+              return make(key);
+            };
+          })();
+        """)
+        page.goto(base + "/portal"); page.wait_for_selector("text=Credit-To-Cash")
+        page.wait_for_selector("text=Turn on notifications")
+        check("borrower sees the Notifications card with a button to turn it on", "Get a message on this phone" in page.inner_text("body"))
+        shot(page, "18-notifications-off")
+        page.click("button:has-text('Turn on notifications')")
+        page.wait_for_selector("text=On for this device")
+        check("turning on saves this device and shows it as on", page.locator("button:has-text('Send a test')").count() == 1 and page.locator("button:has-text('Turn off')").count() == 1)
+        shot(page, "19-notifications-on")
+        page.reload(); page.wait_for_selector("text=On for this device")
+        check("it is still on after reloading the page", True)
+        page.click("button:has-text('Turn off')"); page.wait_for_selector("text=Turn on notifications")
+        check("turning off puts the card back to its first state", page.locator("text=On for this device").count() == 0)
+        sw = page.request.get(base + "/sw.js")
+        swt = sw.text()
+        check("the service worker handles push and notification taps", 'addEventListener("push"' in swt and 'addEventListener("notificationclick"' in swt)
+        check("the service worker is never cached (updates arrive at once)", "no-cache" in (sw.headers.get("cache-control") or ""), sw.headers.get("cache-control", ""))
+        ctx.close()
+        # Without a session there is nothing to subscribe: the rpc refuses.
+        ctx, page = session(None, 430, 900)
+        # Straight to the real server route (the page-level routing above sends /api/rpc to the mock, which has no cookie check).
+        req = urllib.request.Request(f"{base}/api/rpc", data=json.dumps({"fn": "savePushSubscription", "args": ["x@y.com", {}, "ua"]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        try: urllib.request.urlopen(req); status = 200
+        except urllib.error.HTTPError as e: status = e.code
+        check("signed-out visitors cannot register a device", status == 401, str(status))
+        ctx.close()
+
         check("no uncaught browser errors on any screen", not errors, "; ".join(errors[:5]))
         b.close()
 finally:

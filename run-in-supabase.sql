@@ -87,3 +87,19 @@ alter table login_attempts enable row level security;
 -- (empty = follows the company default in Settings)
 -- ============================================================
 alter table loans add column if not exists penalty_rate numeric(5,2);
+
+-- ============================================================
+-- push-notifications: phones/browsers that turned on notifications
+-- ============================================================
+create table if not exists push_subscriptions (
+  id          bigserial primary key,
+  email       text not null,
+  endpoint    text not null unique,
+  p256dh      text not null,
+  auth        text not null,
+  user_agent  text,
+  created_at  timestamptz not null default now(),
+  last_ok_at  timestamptz
+);
+create index if not exists push_subscriptions_email_idx on push_subscriptions (email);
+alter table push_subscriptions enable row level security;

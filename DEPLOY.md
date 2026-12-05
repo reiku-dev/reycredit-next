@@ -122,3 +122,14 @@ Every later change is just `vercel --prod` again.
 ## Tests
 `npm test` runs the loan-engine regression cases (the A., Venah, Glenn and Rey incidents) and an end-to-end
 pass against an in-memory database. Run it before any `vercel --prod` that touches `lib/`.
+
+## Push notifications (optional, one-time setup)
+
+Borrowers can get a message on their phone for statements, due dates, new loans, payments, waivers and announcements.
+
+1. Run `push-notifications.sql` in the Supabase SQL editor (it is also inside `run-in-supabase.sql`).
+2. On your computer run `npm install`, then `node scripts/generate-vapid.js`. It prints three lines.
+3. In Vercel -> Settings -> Environment Variables (Production) add `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (`mailto:` + your email). Redeploy.
+4. Keep those keys forever. If they change, borrowers must turn notifications on again.
+
+Until step 3 is done nothing changes: the notifications card stays hidden in the portal.
