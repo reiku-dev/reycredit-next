@@ -23,9 +23,11 @@ const schema = z.object({
 });
 type FormValues = z.infer<typeof schema>;
 
-export function SignIn({ expired, season }: { expired?: boolean; season?: SeasonId | null }) {
+export function SignIn({ expired, season: dated, previewing }: { expired?: boolean; season?: SeasonId | null; previewing?: boolean }) {
   const router = useRouter();
   const { data: info } = usePortalInfo();
+  // The server already leaves the holiday look out when it is switched off; this also catches a setting changed while the page is open.
+  const season = previewing || info?.seasonalTheme !== false ? dated : null;
   const [error, setError] = React.useState<string | null>(null);
   const [showPassword, setShowPassword] = React.useState(false);
   const [forgot, setForgot] = React.useState(false);

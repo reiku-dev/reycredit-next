@@ -194,6 +194,28 @@ try:
         check("the How to pay menu opens the payment details", "gcash" in body and "credit-to-cash" not in body)
         ctx.close()
 
+        # ---- holiday looks can be switched off in Settings ----
+        ctx, page = session(admin_cookie)
+        page.goto(base + "/admin/settings"); page.wait_for_selector("[data-testid=seasonal-toggle]")
+        check("Settings has a Holiday looks switch, on by default", page.get_attribute("[data-testid=seasonal-toggle]", "aria-checked") == "true")
+        page.click("[data-testid=seasonal-toggle]"); page.wait_for_selector("text=Holiday looks are off")
+        page.reload(); page.wait_for_selector("[data-testid=seasonal-toggle]")
+        check("switching it off is remembered", page.get_attribute("[data-testid=seasonal-toggle]", "aria-checked") == "false")
+        shot(page, "12b-settings-holiday-off")
+        ctx.close()
+        ctx, page = session()
+        page.goto(base + "/"); page.wait_for_selector("h1"); page.wait_for_selector("[data-season=none]", state="attached", timeout=8000)
+        check("with it off the sign-in screen stays plain (whatever the date)", page.locator("[data-testid=season-greeting]").count() == 0 and page.locator("[data-season=none]").count() >= 1)
+        page.goto(base + "/?season=christmas"); page.wait_for_selector("[data-testid=season-greeting]")
+        check("...but ?season= still previews a look", "Pasko" in page.inner_text("[data-testid=season-greeting]"))
+        ctx.close()
+        ctx, page = session(admin_cookie)
+        page.goto(base + "/admin/settings"); page.wait_for_selector("[data-testid=seasonal-toggle]")
+        page.click("[data-testid=seasonal-toggle]"); page.wait_for_selector("text=Holiday looks are on")
+        page.reload(); page.wait_for_selector("[data-testid=seasonal-toggle]")
+        check("switching it back on is remembered", page.get_attribute("[data-testid=seasonal-toggle]", "aria-checked") == "true")
+        ctx.close()
+
         # ---- borrower portal v2: top menu, total outstanding, Active / Closed, Profile + change requests ----
         liza_cookie = token("BORROWER", "liza@example.com")
         loans = mock_rpc("getBorrowerData", "liza@example.com")

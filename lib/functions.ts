@@ -65,6 +65,7 @@ const DEFAULT_CONFIG = {
   PORTAL_URL: "", DOMAIN_URL: "", GCASH_ACCOUNT: "09XXXXXXXXX",
   BPI_ACCOUNT: "", MARIBANK_ACCOUNT: "",
   PENALTY_RATE: "3", LATE_FEE_DEFAULT: "0", OFFICE_HOURS: "Mon – Sat, 8AM – 5PM",
+  SEASONAL_THEME: "on", // "off" stops the sign-in screen from dressing up for holidays
 };
 
 async function getConfig() {
@@ -584,6 +585,7 @@ async function getPortalInfo() {
     companyName: c.COMPANY_NAME, lenderName: c.LENDER_NAME, supportEmail: c.SUPPORT_EMAIL, supportPhone: c.SUPPORT_PHONE,
     address: c.COMPANY_ADDR, hours: c.OFFICE_HOURS, logo: c.LOGO_URL, gcash: c.GCASH_ACCOUNT, bpi: c.BPI_ACCOUNT,
     maribank: c.MARIBANK_ACCOUNT, penaltyRate: Number(c.PENALTY_RATE) || 0,
+    seasonalTheme: String(c.SEASONAL_THEME ?? "on").toLowerCase() !== "off",
   };
 }
 

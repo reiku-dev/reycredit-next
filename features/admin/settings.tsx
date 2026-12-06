@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -83,6 +84,8 @@ function CompanyTab() {
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
   const groups = Array.from(new Set(COMPANY_FIELDS.map((f) => f.group)));
   return (
+    <div className="space-y-5">
+    <SeasonalToggle on={String(data?.SEASONAL_THEME ?? "on").toLowerCase() !== "off"} />
     <form onSubmit={form.handleSubmit((v) => save.mutate(v))} className="space-y-5">
       {groups.map((g) => (
         <SectionCard key={g} title={g}>
@@ -100,6 +103,36 @@ function CompanyTab() {
         <Button type="submit" loading={save.isPending}>Save settings</Button>
       </div>
     </form>
+    </div>
+  );
+}
+
+/** Holiday looks on the sign-in screen. Saves the moment it is flipped. */
+function SeasonalToggle({ on }: { on: boolean }) {
+  const qc = useQueryClient();
+  const save = useMutation({
+    mutationFn: async (next: boolean) => {
+      const res = await rpc("saveConfig", { SEASONAL_THEME: next ? "on" : "off" });
+      if (!res.success) throw new Error((res as { msg?: string }).msg || "Couldn't save.");
+      return next;
+    },
+    onSuccess: (next) => { void qc.invalidateQueries({ queryKey: keys.config }); toast.success(next ? "Holiday looks are on" : "Holiday looks are off"); },
+    onError: (e: Error) => toast.error("Couldn't save", { description: e.message }),
+  });
+  const checked = save.isPending ? !!save.variables : on;
+  return (
+    <SectionCard title="Sign-in look">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <label htmlFor="seasonal-theme" className="text-sm font-medium">Holiday looks</label>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            The sign-in screen dresses up by itself for Christmas, New Year, Holy Week and other Philippine holidays. Turn this off to always show the plain money look.
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">To preview one, add <code className="font-mono">/?season=christmas</code> to your site address.</p>
+        </div>
+        <Switch id="seasonal-theme" data-testid="seasonal-toggle" checked={checked} disabled={save.isPending} onCheckedChange={(v) => save.mutate(v)} aria-label="Holiday looks" />
+      </div>
+    </SectionCard>
   );
 }
 
