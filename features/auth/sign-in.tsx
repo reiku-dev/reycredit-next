@@ -7,6 +7,8 @@ import { z } from "zod";
 import { Eye, EyeOff, Lock, Mail, ShieldCheck, Smartphone, Wallet } from "lucide-react";
 import { Brand } from "@/components/app/brand";
 import { InstallPrompt } from "@/components/app/install-prompt";
+import { SiteFooter } from "@/components/app/site-footer";
+import { Art } from "@/components/app/holiday-art";
 import { MoneyBackdrop } from "@/components/app/money-backdrop";
 import { Field, ThemeToggle } from "@/components/app/primitives";
 import { Alert } from "@/components/ui/alert";
@@ -58,7 +60,7 @@ export function SignIn({ expired, season: dated, previewing }: { expired?: boole
       {/* Brand panel */}
       <aside className="relative hidden overflow-hidden bg-sidebar p-12 text-sidebar-foreground lg:flex lg:flex-col lg:justify-between">
         <MoneyBackdrop season={season} className="absolute inset-0" />
-        <Brand inverted className="relative" />
+        <Brand inverted season={season} className="relative" />
         <div className="relative max-w-md">
           <h2 className="text-balance text-3xl font-semibold leading-tight tracking-tight text-white">Your balance, due dates and payments, always up to date.</h2>
           <p className="mt-4 text-[15px] leading-relaxed text-sidebar-foreground/75">
@@ -79,19 +81,19 @@ export function SignIn({ expired, season: dated, previewing }: { expired?: boole
             ))}
           </ul>
         </div>
-        <p className="relative text-xs text-sidebar-muted">© 2026 Rey Flores Pedrabuena. All rights reserved.</p>
+        <SiteFooter className="relative text-sidebar-muted" />
       </aside>
 
       {/* Form */}
       <main className="relative flex flex-col px-5 py-6 sm:px-10">
         <div className="flex items-center justify-between lg:justify-end">
-          <Brand inverted className="lg:hidden" />
+          <Brand inverted season={season} className="lg:hidden" />
           <ThemeToggle className="text-white hover:bg-white/10 hover:text-white lg:text-foreground lg:hover:bg-accent lg:hover:text-accent-foreground" />
         </div>
         <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center py-8 lg:py-10">
          <div className="rounded-2xl border border-white/10 bg-card/90 p-6 shadow-2xl backdrop-blur-md max-lg:ring-1 max-lg:ring-white/5 lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none lg:backdrop-blur-none">
           {season ? (
-            <p data-testid="season-greeting" className="mb-3 inline-flex w-fit items-center rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">{LOOKS[season].greeting}</p>
+            <p data-testid="season-greeting" className="mb-3 inline-flex w-fit items-center rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary"><Art id={LOOKS[season].icon} className="mr-1.5 size-4" />{LOOKS[season].greeting}</p>
           ) : null}
           <h1 className="text-2xl font-semibold tracking-tight">Sign in to {company}</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">Track your balance, due dates and payments.</p>
@@ -151,6 +153,7 @@ export function SignIn({ expired, season: dated, previewing }: { expired?: boole
           </div>
          </div>
         </div>
+        <SiteFooter className="pb-2 text-center text-white/70 lg:text-muted-foreground" />
       </main>
 
       <ForgotPasswordDialog open={forgot} onOpenChange={setForgot} />

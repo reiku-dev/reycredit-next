@@ -50,6 +50,7 @@ const COMPANY_FIELDS: { key: string; label: string; hint?: string; group: string
   { key: "LENDER_NAME", label: "Lender's full name", group: "Business", hint: "Appears on the loan agreement." },
   { key: "COMPANY_ADDR", label: "Company address", group: "Business" },
   { key: "LENDER_ADDR", label: "Lender's address", group: "Business" },
+  { key: "SEC_REG_NO", label: "Registration / Certificate of Authority no.", group: "Business", hint: "Optional. Shown in the footer and on the privacy and charges pages." },
   { key: "SUPPORT_EMAIL", label: "Support email", group: "Contact" },
   { key: "SUPPORT_PHONE", label: "Support phone", group: "Contact" },
   { key: "OFFICE_HOURS", label: "Office hours", group: "Contact" },

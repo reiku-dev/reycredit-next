@@ -4,6 +4,7 @@
     Every function here has the exact name the front-end already calls,
     so /public/index.html needed zero changes beyond the RPC transport.
     ============================================================ */
+import { annualFromMonthly, effectiveMonthlyRate } from "./disclosure";
 import type { Config, LoanRow, BorrowerRow, LoanWithBorrower, BankInfo, EngineLoan, EnginePayment, PaymentRow, ScheduleRow, MailAttachment } from "./types";
 import { db } from "./supabase";
 import { hashPassword, verifyPassword } from "./auth";
@@ -65,6 +66,7 @@ const DEFAULT_CONFIG = {
   PORTAL_URL: "", DOMAIN_URL: "", GCASH_ACCOUNT: "09XXXXXXXXX",
   BPI_ACCOUNT: "", MARIBANK_ACCOUNT: "",
   PENALTY_RATE: "3", LATE_FEE_DEFAULT: "0", OFFICE_HOURS: "Mon – Sat, 8AM – 5PM",
+  SEC_REG_NO: "", // optional: SEC registration / Certificate of Authority number, shown in footers
   SEASONAL_THEME: "on", // "off" stops the sign-in screen from dressing up for holidays
 };
 
@@ -329,6 +331,8 @@ async function loanPayload(loanRow: LoanWithBorrower, banksById: Map<number, Ban
     loanName: loanRow.loan_name, loanType: loanRow.loan_type || (loanRow.loan_name.toLowerCase().includes("cash") ? "Cash Loan" : "Item Loan"),
     startDate: fmtDate(loanRow.start_date, "MMMM dd, yyyy"), startDateISO: fmtDate(loanRow.start_date, "yyyy-MM-dd"),
     totalPayable: Number(loanRow.total_payable), originalAmount: Number(loanRow.principal), terms: Number(loanRow.terms),
+    effectiveMonthlyRate: effectiveMonthlyRate(Number(loanRow.principal), Number(loanRow.monthly_amort), Number(loanRow.terms), Number(loanRow.processing_fee) || 0),
+    effectiveAnnualRate: annualFromMonthly(effectiveMonthlyRate(Number(loanRow.principal), Number(loanRow.monthly_amort), Number(loanRow.terms), Number(loanRow.processing_fee) || 0)),
     monthlyRate: `${Number(loanRow.monthly_rate).toFixed(2)}%`, effectiveRate: `${(Number(loanRow.monthly_rate) * 12).toFixed(2)}%`,
     totalInterest: Number(loanRow.total_interest), processingFee: Number(loanRow.processing_fee),
     lateFee: Number(loanRow.late_fee) || 0, lateFeeFromISO: loanRow.late_fee_from ? fmtDate(loanRow.late_fee_from, "yyyy-MM-dd") : "",
@@ -586,6 +590,7 @@ async function getPortalInfo() {
     address: c.COMPANY_ADDR, hours: c.OFFICE_HOURS, logo: c.LOGO_URL, gcash: c.GCASH_ACCOUNT, bpi: c.BPI_ACCOUNT,
     maribank: c.MARIBANK_ACCOUNT, penaltyRate: Number(c.PENALTY_RATE) || 0,
     seasonalTheme: String(c.SEASONAL_THEME ?? "on").toLowerCase() !== "off",
+    registration: String(c.SEC_REG_NO || "").trim(),
   };
 }
 

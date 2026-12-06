@@ -29,6 +29,12 @@ const BRAND = "#2563eb", OK = "#16a34a", BAD = "#dc2626", WARN = "#b45309";
 const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
 
+/** Links to the privacy policy and the interest and charges page, when the portal address is known. */
+function legalLinks(cfg: Config): string {
+  const base = String(cfg.PORTAL_URL || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(base)) return "";
+  return `<a href="${base}/privacy" style="color:#94a3b8;text-decoration:underline;">Privacy Policy</a> &middot; <a href="${base}/disclosure" style="color:#94a3b8;text-decoration:underline;">Interest &amp; charges</a><br>`;
+}
 function shell(cfg: Config, subtitle: string, body: string, note?: string) {
   return `<div style="margin:0;padding:32px 12px;background:${SURF};font-family:${FONT};">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;margin:0 auto;background:#fff;border:1px solid ${LINE};border-radius:14px;overflow:hidden;">
@@ -46,7 +52,7 @@ function shell(cfg: Config, subtitle: string, body: string, note?: string) {
         <a href="mailto:${cfg.SUPPORT_EMAIL}" style="color:${BRAND};text-decoration:none;">${cfg.SUPPORT_EMAIL}</a>
       </div>
       <div style="font-size:11px;color:#94a3b8;line-height:1.7;margin-top:14px;padding-top:14px;border-top:1px solid ${LINE};">
-        ${note}<br>&copy; ${new Date().getFullYear()} ${cfg.COMPANY_NAME}
+        ${note}<br>${legalLinks(cfg)}&copy; ${new Date().getFullYear()} ${cfg.COMPANY_NAME}
       </div>
     </td></tr>
   </table></div>`;

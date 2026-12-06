@@ -8,11 +8,9 @@ export const metadata: Metadata = {
   title: { default: "Rey Credit", template: "%s · Rey Credit" },
   description: "Track your balance, due dates and payments.",
   applicationName: "Rey Credit",
-  authors: [{ name: "Rey Flores Pedrabuena" }],
-  manifest: "/manifest.json",
+    manifest: "/manifest.json",
   icons: { icon: "/icons/favicon-32.png", apple: "/icons/apple-touch-icon.png" },
   appleWebApp: { capable: true, title: "Rey Credit", statusBarStyle: "default" },
-  other: { copyright: "Copyright (c) 2026 Rey Flores Pedrabuena. All rights reserved." },
 };
 
 export const viewport: Viewport = {

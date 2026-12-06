@@ -10,6 +10,12 @@ import type { LoanDetail } from "@/lib/functions";
 import { Brand } from "@/components/app/brand";
 import { InstallPrompt } from "@/components/app/install-prompt";
 import { NotificationsBell, NotificationsPrompt } from "@/features/portal/notifications";
+import Link from "next/link";
+import { Art } from "@/components/app/holiday-art";
+import { MoneyBackdrop } from "@/components/app/money-backdrop";
+import { useHolidaySeason } from "@/lib/client/use-season";
+import { LOOKS, type SeasonId } from "@/lib/season";
+import { SiteFooter } from "@/components/app/site-footer";
 import { ProfileSection, useProfileRequests } from "@/features/portal/profile";
 import { Avatar, CardSkeleton, CopyButton, EmptyState, ErrorState, Field, KeyValue, Money, SectionCard, StatusBadge, ThemeToggle, Tile } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
@@ -55,12 +61,12 @@ function useHashTab(): [TabKey, (k: TabKey) => void] {
 export function Portal() {
   const session = useSession();
   const signOut = useSignOut();
-  const { data: info } = usePortalInfo();
   const loans = useQuery({ queryKey: ["portalLoans", session.email], queryFn: async () => (await rpc("getBorrowerData", session.email)) as LoanDetail[] });
   const profile = useQuery({ queryKey: ["profile", session.email], queryFn: () => rpcRead("getBorrowerPersonalDetails", session.email) });
   const requests = useProfileRequests(session.email);
   const [pw, setPw] = React.useState(false);
   const [tab, go] = useHashTab();
+  const season = useHolidaySeason();
 
   const name = profile.data?.name || session.email.split("@")[0];
 
@@ -68,7 +74,7 @@ export function Portal() {
     <div className="min-h-dvh">
       <header className="sticky top-0 z-30 border-b bg-background/85 backdrop-blur supports-[backdrop-filter]:bg-background/70">
         <div className="mx-auto flex h-14 max-w-4xl items-center gap-2 px-4">
-          <Brand />
+          <Brand season={season} />
           <div className="ml-auto flex items-center gap-1">
             <NotificationsBell />
             <ThemeToggle />
@@ -80,6 +86,7 @@ export function Portal() {
             </Button>
           </div>
         </div>
+        {season ? <div aria-hidden data-testid="season-accent" className="h-0.5 w-full" style={{ background: `linear-gradient(90deg, ${LOOKS[season].glowA}, ${LOOKS[season].line}, ${LOOKS[season].glowB})` }} /> : null}
         <nav aria-label="Portal sections" className="border-t">
           <div className="mx-auto flex max-w-4xl gap-1 overflow-x-auto px-3 py-1.5">
             {TABS.map((t) => {
@@ -114,6 +121,7 @@ export function Portal() {
           </div>
         </div>
 
+        {tab === "loans" && season ? <HolidayBanner season={season} name={name.split(" ")[0]} /> : null}
         {tab === "loans" ? (<><InstallPrompt /><NotificationsPrompt /></>) : null}
 
         {tab === "loans" ? (
@@ -131,11 +139,28 @@ export function Portal() {
         {tab === "help" ? <Support /> : null}
         {tab === "profile" ? <ProfileSection email={session.email} /> : null}
 
-        <p className="pb-4 text-center text-xs text-muted-foreground">© 2026 {info?.lenderName && info.lenderName !== "Your Name" ? info.lenderName : "Rey Flores Pedrabuena"}. All rights reserved.</p>
+        <SiteFooter className="pb-4 text-center text-muted-foreground" />
       </main>
 
       <PasswordDialog open={pw} onOpenChange={setPw} email={session.email} />
     </div>
+  );
+}
+
+/** A slim greeting for the day's holiday, with the same moving picture as the sign-in screen. */
+function HolidayBanner({ season, name }: { season: SeasonId; name: string }) {
+  const look = LOOKS[season];
+  return (
+    <section data-testid="holiday-banner" aria-label={look.name} className="relative isolate overflow-hidden rounded-2xl text-white shadow-card">
+      <MoneyBackdrop season={season} compact className="absolute inset-0 -z-10" />
+      <div className="flex items-center gap-4 px-5 py-5 sm:px-6">
+        <Art id={look.icon} className="size-12 shrink-0 drop-shadow-lg sm:size-14" />
+        <div className="min-w-0">
+          <p className="text-lg font-semibold leading-tight tracking-tight sm:text-xl">{name ? `${look.greeting.replace(/[!.]$/, "")}, ${name}${look.greeting.endsWith("!") ? "!" : ""}` : look.greeting}</p>
+          <p className="mt-1 text-sm text-white/80">{look.wish}</p>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -245,16 +270,22 @@ function LoanCard({ loan, email }: { loan: LoanDetail; email: string }) {
           <div className="grid gap-x-10 sm:grid-cols-2">
             <KeyValue rows={[
               { label: "Amount borrowed", value: <Money value={loan.originalAmount} /> },
-              { label: "Interest", value: `${loan.monthlyRate} per month` },
+              { label: "Interest", value: `${loan.monthlyRate} per month, flat` },
+              { label: "Effective interest rate", value: `${loan.effectiveMonthlyRate}% a month (about ${loan.effectiveAnnualRate}% a year)`, hide: !loan.effectiveMonthlyRate },
               { label: "Term", value: plural(loan.terms, "month") },
+              { label: "Processing fee", value: <Money value={loan.processingFee} />, hide: !loan.processingFee },
             ]} />
             <KeyValue rows={[
               { label: "Total payable", value: <Money value={loan.totalPayable} /> },
               { label: "Monthly amortization", value: <Money value={loan.monthlyAmort} /> },
               { label: "Due every", value: `Day ${loan.dueDay}` },
+              { label: "Late payment penalty", value: loan.penaltyRateOwn != null ? `${loan.penaltyRate}% of what is unpaid on each due date` : `${loan.penaltyRate}% of the bill, once, if it is not paid by its due date`, hide: !loan.penaltyRate },
               { label: "Late payment fee", value: <Money value={loan.lateFee} />, hide: !loan.lateFee },
             ]} />
           </div>
+          <p className="mt-4 text-xs text-muted-foreground">
+            How these are worked out is explained on our <Link href="/disclosure" className="font-medium text-primary hover:underline">Interest &amp; charges</Link> page. Your loan agreement applies if anything differs.
+          </p>
         </TabsContent>
       </Tabs>
     </SectionCard>
