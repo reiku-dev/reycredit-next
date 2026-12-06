@@ -7,6 +7,7 @@ import { z } from "zod";
 import { Eye, EyeOff, Lock, Mail, ShieldCheck, Smartphone, Wallet } from "lucide-react";
 import { Brand } from "@/components/app/brand";
 import { InstallPrompt } from "@/components/app/install-prompt";
+import { MoneyBackdrop } from "@/components/app/money-backdrop";
 import { Field, ThemeToggle } from "@/components/app/primitives";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -48,11 +49,12 @@ export function SignIn({ expired }: { expired?: boolean }) {
   const company = info?.companyName || "Rey Credit";
 
   return (
-    <div className="grid min-h-dvh lg:grid-cols-[1.05fr_1fr]">
+    <div className="relative isolate grid min-h-dvh lg:grid-cols-[1.05fr_1fr]">
+      {/* On a phone the same scene fills the whole screen behind the form. */}
+      <MoneyBackdrop className="fixed inset-0 -z-10 lg:hidden" />
       {/* Brand panel */}
       <aside className="relative hidden overflow-hidden bg-sidebar p-12 text-sidebar-foreground lg:flex lg:flex-col lg:justify-between">
-        <div className="pointer-events-none absolute -right-32 -top-32 size-[28rem] rounded-full bg-primary/25 blur-3xl" aria-hidden />
-        <div className="pointer-events-none absolute -bottom-40 -left-24 size-[26rem] rounded-full bg-[hsl(262_70%_55%)]/15 blur-3xl" aria-hidden />
+        <MoneyBackdrop className="absolute inset-0" />
         <Brand inverted className="relative" />
         <div className="relative max-w-md">
           <h2 className="text-balance text-3xl font-semibold leading-tight tracking-tight text-white">Your balance, due dates and payments, always up to date.</h2>
@@ -80,10 +82,11 @@ export function SignIn({ expired }: { expired?: boolean }) {
       {/* Form */}
       <main className="relative flex flex-col px-5 py-6 sm:px-10">
         <div className="flex items-center justify-between lg:justify-end">
-          <Brand className="lg:hidden" />
-          <ThemeToggle />
+          <Brand inverted className="lg:hidden" />
+          <ThemeToggle className="text-white hover:bg-white/10 hover:text-white lg:text-foreground lg:hover:bg-accent lg:hover:text-accent-foreground" />
         </div>
-        <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center py-10">
+        <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center py-8 lg:py-10">
+         <div className="rounded-2xl border border-white/10 bg-card/90 p-6 shadow-2xl backdrop-blur-md max-lg:ring-1 max-lg:ring-white/5 lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none lg:backdrop-blur-none">
           <h1 className="text-2xl font-semibold tracking-tight">Sign in to {company}</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">Track your balance, due dates and payments.</p>
 
@@ -140,6 +143,7 @@ export function SignIn({ expired }: { expired?: boolean }) {
               Forgot your password?
             </button>
           </div>
+         </div>
         </div>
       </main>
 
