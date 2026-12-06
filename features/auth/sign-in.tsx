@@ -15,6 +15,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "@/components/ui/input";
 import { usePortalInfo } from "@/lib/client/queries";
 import { rpc } from "@/lib/client/rpc";
+import { LOOKS, type SeasonId } from "@/lib/season";
 
 const schema = z.object({
   email: z.string().trim().min(1, "Enter your email.").email("That doesn't look like an email address."),
@@ -22,7 +23,7 @@ const schema = z.object({
 });
 type FormValues = z.infer<typeof schema>;
 
-export function SignIn({ expired }: { expired?: boolean }) {
+export function SignIn({ expired, season }: { expired?: boolean; season?: SeasonId | null }) {
   const router = useRouter();
   const { data: info } = usePortalInfo();
   const [error, setError] = React.useState<string | null>(null);
@@ -51,10 +52,10 @@ export function SignIn({ expired }: { expired?: boolean }) {
   return (
     <div className="relative isolate grid min-h-dvh lg:grid-cols-[1.05fr_1fr]">
       {/* On a phone the same scene fills the whole screen behind the form. */}
-      <MoneyBackdrop className="fixed inset-0 -z-10 lg:hidden" />
+      <MoneyBackdrop season={season} className="fixed inset-0 -z-10 lg:hidden" />
       {/* Brand panel */}
       <aside className="relative hidden overflow-hidden bg-sidebar p-12 text-sidebar-foreground lg:flex lg:flex-col lg:justify-between">
-        <MoneyBackdrop className="absolute inset-0" />
+        <MoneyBackdrop season={season} className="absolute inset-0" />
         <Brand inverted className="relative" />
         <div className="relative max-w-md">
           <h2 className="text-balance text-3xl font-semibold leading-tight tracking-tight text-white">Your balance, due dates and payments, always up to date.</h2>
@@ -87,6 +88,9 @@ export function SignIn({ expired }: { expired?: boolean }) {
         </div>
         <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center py-8 lg:py-10">
          <div className="rounded-2xl border border-white/10 bg-card/90 p-6 shadow-2xl backdrop-blur-md max-lg:ring-1 max-lg:ring-white/5 lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none lg:backdrop-blur-none">
+          {season ? (
+            <p data-testid="season-greeting" className="mb-3 inline-flex w-fit items-center rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">{LOOKS[season].greeting}</p>
+          ) : null}
           <h1 className="text-2xl font-semibold tracking-tight">Sign in to {company}</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">Track your balance, due dates and payments.</p>
 

@@ -1,5 +1,6 @@
 import * as React from "react";
 import { cn } from "@/lib/client/utils";
+import { LOOKS, type SeasonId } from "@/lib/season";
 
 /**
  * A calm, animated "money" scene for the sign-in screen: coins that flip and rise, credit cards that drift,
@@ -37,9 +38,14 @@ const SYMBOLS: { x: number; y: number; t: string; d: number; s: number }[] = [
   { x: 52, y: 78, t: "₱", d: 1, s: 46 },
 ];
 
-export function MoneyBackdrop({ className }: { className?: string }) {
+// Holiday pieces: x = % from the left, size in px, start delay and trip time in seconds. Fixed, not random.
+const PIECES = Array.from({ length: 14 }, (_, i) => ({ x: (i * 37 + 5) % 96, s: 18 + ((i * 11) % 22), d: (i * 1.9) % 13, t: 13 + ((i * 5) % 9) }));
+
+export function MoneyBackdrop({ className, season }: { className?: string; season?: SeasonId | null }) {
+  const look = season ? LOOKS[season] : null;
+  const vars = look ? ({ ["--mb-bg" as string]: look.bg, ["--mb-ga" as string]: look.glowA, ["--mb-gb" as string]: look.glowB, ["--mb-line" as string]: look.line } as React.CSSProperties) : undefined;
   return (
-    <div aria-hidden className={cn("mb-scene pointer-events-none overflow-hidden", className)}>
+    <div aria-hidden data-season={season || "none"} style={vars} className={cn("mb-scene pointer-events-none overflow-hidden", className)}>
       <div className="mb-glow mb-glow-a" />
       <div className="mb-glow mb-glow-b" />
       <div className="mb-grid" />
@@ -53,16 +59,25 @@ export function MoneyBackdrop({ className }: { className?: string }) {
           </linearGradient>
         </defs>
         <path className="mb-area" d="M0 140 L40 122 L80 130 L130 96 L180 108 L230 70 L280 82 L330 44 L400 24 L400 160 L0 160 Z" fill="url(#mb-area)" />
-        <path className="mb-line" pathLength={1} d="M0 140 L40 122 L80 130 L130 96 L180 108 L230 70 L280 82 L330 44 L400 24" fill="none" stroke="#7dd3fc" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+        <path className="mb-line" pathLength={1} d="M0 140 L40 122 L80 130 L130 96 L180 108 L230 70 L280 82 L330 44 L400 24" fill="none" stroke="var(--mb-line, #7dd3fc)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
       </svg>
 
-      {SYMBOLS.map((s, i) => (
+      {look
+        ? PIECES.map((p, i) => (
+            <span key={i} className={look.mode === "fall" ? "mb-piece mb-piece-fall" : "mb-piece mb-piece-rise"}
+              style={{ left: `${p.x}%`, fontSize: p.s, animationDelay: `-${p.d}s`, animationDuration: `${p.t}s` }}>
+              {look.glyphs[i % look.glyphs.length]}
+            </span>
+          ))
+        : null}
+
+      {(look ? [] : SYMBOLS).map((s, i) => (
         <span key={i} className="mb-symbol" style={{ left: `${s.x}%`, top: `${s.y}%`, fontSize: s.s, animationDelay: `${s.d}s` }}>
           {s.t}
         </span>
       ))}
 
-      {CARDS.map((c, i) => (
+      {(look ? [] : CARDS).map((c, i) => (
         <div key={i} className="mb-card" style={{ left: `${c.x}%`, top: `${c.y}%`, width: c.w, ["--r" as string]: `${c.r}deg`, animationDelay: `${c.d}s`, animationDuration: `${c.t}s`, background: `linear-gradient(135deg, ${c.from}, ${c.to})` }}>
           <span className="mb-chip" />
           <span className="mb-wave" />
@@ -70,7 +85,7 @@ export function MoneyBackdrop({ className }: { className?: string }) {
         </div>
       ))}
 
-      {COINS.map((c, i) => (
+      {(!look || look.coins ? COINS : []).map((c, i) => (
         <div key={i} className="mb-coin-rise" style={{ left: `${c.x}%`, width: c.s, height: c.s, animationDelay: `-${c.d}s`, animationDuration: `${c.t}s` }}>
           <div className="mb-coin" style={{ fontSize: c.s * 0.52, animationDelay: `-${c.d}s` }}>
             {c.glyph}

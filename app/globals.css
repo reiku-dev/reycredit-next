@@ -92,10 +92,10 @@
 }
 
 /* ---- sign-in "money" backdrop (components/app/money-backdrop.tsx) ---- */
-.mb-scene { position: absolute; inset: 0; background: linear-gradient(160deg, #09101f 0%, #0e1d49 55%, #1b1360 100%); }
+.mb-scene { position: absolute; inset: 0; background: var(--mb-bg, linear-gradient(160deg, #09101f 0%, #0e1d49 55%, #1b1360 100%)); }
 .mb-glow { position: absolute; border-radius: 9999px; filter: blur(64px); opacity: .55; will-change: transform; }
-.mb-glow-a { width: 22rem; height: 22rem; right: -8rem; top: -7rem; background: hsl(221 90% 55% / .55); animation: mb-glow 14s ease-in-out infinite alternate; }
-.mb-glow-b { width: 20rem; height: 20rem; left: -7rem; bottom: -6rem; background: hsl(262 80% 58% / .45); animation: mb-glow 17s ease-in-out -6s infinite alternate; }
+.mb-glow-a { width: 22rem; height: 22rem; right: -8rem; top: -7rem; background: var(--mb-ga, hsl(221 90% 55% / .55)); animation: mb-glow 14s ease-in-out infinite alternate; }
+.mb-glow-b { width: 20rem; height: 20rem; left: -7rem; bottom: -6rem; background: var(--mb-gb, hsl(262 80% 58% / .45)); animation: mb-glow 17s ease-in-out -6s infinite alternate; }
 .mb-grid { position: absolute; inset: 0; opacity: .5;
   background-image: linear-gradient(hsl(0 0% 100% / .05) 1px, transparent 1px), linear-gradient(90deg, hsl(0 0% 100% / .05) 1px, transparent 1px);
   background-size: 44px 44px; mask-image: radial-gradient(ellipse at 50% 40%, #000 20%, transparent 75%); -webkit-mask-image: radial-gradient(ellipse at 50% 40%, #000 20%, transparent 75%); }
@@ -118,7 +118,13 @@
 @keyframes mb-glow { from { transform: translate3d(0, 0, 0) scale(1) } to { transform: translate3d(-30px, 24px, 0) scale(1.12) } }
 @keyframes mb-draw { 0% { stroke-dashoffset: 1 } 60%, 85% { stroke-dashoffset: 0 } 100% { stroke-dashoffset: -1 } }
 @keyframes mb-area { 0%, 20% { opacity: 0 } 60%, 85% { opacity: 1 } 100% { opacity: 0 } }
+/* holiday pieces: snow, hearts, lanterns... fall from the top or rise from the bottom */
+.mb-piece { position: absolute; line-height: 1; opacity: 0; will-change: transform, opacity; filter: drop-shadow(0 2px 6px rgb(0 0 0 / .35)); color: rgb(255 255 255 / .85); }
+.mb-piece-fall { top: 0; animation: mb-fall linear infinite; }
+.mb-piece-rise { bottom: 0; animation: mb-rise linear infinite; }
+@keyframes mb-fall { 0% { transform: translate3d(0, -12vh, 0) rotate(0deg); opacity: 0 } 10% { opacity: .9 } 50% { transform: translate3d(18px, 48vh, 0) rotate(120deg) } 90% { opacity: .8 } 100% { transform: translate3d(-14px, 112vh, 0) rotate(240deg); opacity: 0 } }
 @media (prefers-reduced-motion: reduce) {
+  .mb-piece { animation: none !important; opacity: .6; top: 30%; }
   .mb-glow, .mb-line, .mb-area, .mb-symbol, .mb-card, .mb-coin, .mb-coin-rise { animation: none !important; }
   .mb-line { stroke-dashoffset: 0; } .mb-area { opacity: 1; }
   .mb-coin-rise { opacity: .7; bottom: auto; top: 58%; }
