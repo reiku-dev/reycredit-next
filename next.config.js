@@ -6,10 +6,24 @@ module.exports = {
   poweredByHeader: false,
   async headers() {
     // The service worker must always be re-checked, or an updated one (and its push handling) can take days to arrive.
-    return [{ source: "/sw.js", headers: [
-      { key: "Cache-Control", value: "no-cache, no-store, must-revalidate" },
-      { key: "Service-Worker-Allowed", value: "/" },
-    ] }];
+    return [
+      { source: "/sw.js", headers: [
+        { key: "Cache-Control", value: "no-cache, no-store, must-revalidate" },
+        { key: "Service-Worker-Allowed", value: "/" },
+      ] },
+      // Security headers on every page. frame-ancestors/X-Frame-Options stop the app being embedded in another site (clickjacking).
+      // No script-src rule on purpose: Next.js needs inline scripts and a strict one would need nonces (see AUDIT.md).
+      { source: "/:path*", headers: [
+        { key: "Strict-Transport-Security", value: "max-age=31536000" },
+        { key: "X-Content-Type-Options", value: "nosniff" },
+        { key: "X-Frame-Options", value: "DENY" },
+        { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+        { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()" },
+        { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+        { key: "Content-Security-Policy", value: "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'" },
+      ] },
+      { source: "/api/:path*", headers: [{ key: "Cache-Control", value: "no-store" }] },
+    ];
   },
   webpack(config) {
     // lib/assets/signature.local.* is optional and git-ignored (the signature lives in a Vercel env var),

@@ -143,3 +143,8 @@ You approve or decline under **Requests** in the admin (a number badge shows how
 2. New requests are emailed to your Support email (Settings). Approving or declining emails and pushes the borrower.
 
 Until the SQL is run, the Profile tab stays read-only and the Requests page says what to run. The sign-in email can't be changed this way.
+
+
+## Security (Phase 1)
+
+Run `security-phase1.sql` in Supabase **before** deploying this version. Details, checklist and env var names are in `AUDIT.md`.

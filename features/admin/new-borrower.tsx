@@ -4,8 +4,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { ArrowLeft, KeyRound, UserPlus, Users } from "lucide-react";
-import { CopyButton, Field, PageHeader, SectionCard } from "@/components/app/primitives";
+import { ArrowLeft, UserPlus, Users } from "lucide-react";
+import { Field, PageHeader, SectionCard } from "@/components/app/primitives";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -23,7 +23,7 @@ export function NewBorrower() {
   const { data: loans } = useLoans();
   const [mode, setMode] = React.useState<Mode>("new");
   const [existing, setExisting] = React.useState("");
-  const [created, setCreated] = React.useState<{ row: number; pin?: string; msg: string } | null>(null);
+  const [created, setCreated] = React.useState<{ row: number; sent: boolean; msg: string } | null>(null);
   const form = useLoanForm();
 
   const borrowers = React.useMemo(() => {
@@ -50,12 +50,12 @@ export function NewBorrower() {
       const payload = toServerPayload(values, { includeBankCost: true });
       const res = mode === "new" ? await rpc("addNewBorrower", payload) : await rpc("addLoanToExistingBorrower", payload);
       if (!res.success) throw new Error(res.msg || "Couldn't save the loan.");
-      return res as { success: true; msg: string; rowIndex: number; pin?: string };
+      return res as { success: true; msg: string; rowIndex: number; setupSent?: boolean };
     },
     onSuccess: (res) => {
       refresh(res.rowIndex);
       toast.success(mode === "new" ? "Borrower added" : "Loan added", { description: res.msg });
-      if (res.pin) setCreated({ row: res.rowIndex, pin: res.pin, msg: res.msg });
+      if (mode === "new") setCreated({ row: res.rowIndex, sent: !!res.setupSent, msg: res.msg });
       else router.push(`/admin/loans/${res.rowIndex}`);
     },
     onError: (e: Error) => toast.error("Couldn't save", { description: e.message }),
@@ -146,18 +146,13 @@ export function NewBorrower() {
             <DialogDescription>{created?.msg}</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
-            <Alert variant="info">
-              The sign-in PIN below was also emailed to the borrower. It is shown only now. If the email didn't arrive, share it yourself.
+            <Alert variant={created?.sent ? "info" : "warning"}>
+              {created?.sent
+                ? "The borrower was emailed a one-time link to choose their own password. It works once and expires in 72 hours. No password or PIN is ever shown or emailed."
+                : "The welcome email did not go out. Open the loan and use Resend welcome to send the set-password link."}
             </Alert>
-            <div className="flex items-center justify-between rounded-lg border bg-muted/40 px-4 py-3">
-              <span className="flex items-center gap-2 text-sm text-muted-foreground">
-                <KeyRound className="size-4" /> Temporary PIN
-              </span>
-              <span className="num text-2xl font-semibold tracking-[0.3em]">{created?.pin}</span>
-            </div>
           </DialogBody>
           <DialogFooter>
-            {created?.pin ? <CopyButton text={created.pin} label="Copy PIN" /> : null}
             <Button onClick={() => created && router.push(`/admin/loans/${created.row}`)}>Open loan</Button>
           </DialogFooter>
         </DialogContent>

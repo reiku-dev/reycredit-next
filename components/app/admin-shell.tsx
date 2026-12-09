@@ -23,6 +23,7 @@ import { Brand } from "@/components/app/brand";
 import { CommandMenu } from "@/components/app/command-menu";
 import { Avatar, ThemeToggle } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
@@ -161,6 +162,20 @@ function UserMenu({ compact }: { compact?: boolean }) {
   );
 }
 
+/** Tells the owner when the security migration has not been run yet (shown only then). */
+function SecurityBanner() {
+  const q = useQuery({ queryKey: ["securityStatus"], queryFn: () => rpc("getSecurityStatus"), staleTime: 5 * 60_000, retry: false });
+  const s = q.data;
+  if (!s || (s.ok && s.sessionSecretOk)) return null;
+  return (
+    <Alert variant="warning" className="mb-4">
+      {!s.ok
+        ? <span><b>Security setup is not finished.</b> Run <code>security-phase1.sql</code> in Supabase (missing: {s.missing.join(", ")}). Until then sign-in limits only hold per server and accounts cannot be signed out remotely.</span>
+        : <span><b>SESSION_SECRET is short.</b> Use a random value of 32 or more characters in Vercel.</span>}
+    </Alert>
+  );
+}
+
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -221,7 +236,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="page-enter mx-auto w-full max-w-[1280px] flex-1 px-3 py-5 sm:px-6 sm:py-7">{children}</main>
+        <main className="page-enter mx-auto w-full max-w-[1280px] flex-1 px-3 py-5 sm:px-6 sm:py-7"><SecurityBanner />{children}</main>
       </div>
 
       {/* Mobile drawer */}

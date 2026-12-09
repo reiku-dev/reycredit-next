@@ -15,7 +15,7 @@ import { rpcRead } from "@/lib/client/rpc";
 
 const TYPE_LABEL: Record<string, string> = {
   receipt: "Receipt", statement: "Statement", reminder: "Reminder", welcome: "Welcome", new_loan: "New loan",
-  reset_pin: "PIN reset", announcement: "Announcement", late_fee_notice: "Late fee notice", due_today: "Due today", profile: "Profile",
+  reset_pin: "PIN reset", reset_link: "Password reset", announcement: "Announcement", late_fee_notice: "Late fee notice", due_today: "Due today", profile: "Profile",
 };
 const label = (t: string) => TYPE_LABEL[t] || t.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 
@@ -126,7 +126,7 @@ function EmailDialog({ id, onClose }: { id: number | null; onClose: () => void }
               {e.status !== "sent" ? <Alert variant="danger">This email failed to send{e.error ? `: ${e.error}` : "."}</Alert> : null}
               {e.attachments ? <p className="flex items-center gap-1.5 text-[13px] text-muted-foreground"><Paperclip className="size-3.5" /> {e.attachments}</p> : null}
               {e.bodySkipped ? (
-                <Alert variant="info">The body of PIN emails is never stored.</Alert>
+                <Alert variant="info">The body of password-reset emails is never stored.</Alert>
               ) : e.bodyStored ? (
                 <iframe title="Email body" sandbox="" srcDoc={e.html} className="h-[60dvh] w-full rounded-lg border bg-white" />
               ) : (

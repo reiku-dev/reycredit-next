@@ -8,6 +8,8 @@ import { annualFromMonthly, effectiveMonthlyRate } from "./disclosure";
 import type { Config, LoanRow, BorrowerRow, LoanWithBorrower, BankInfo, EngineLoan, EnginePayment, PaymentRow, ScheduleRow, MailAttachment } from "./types";
 import { db } from "./supabase";
 import { hashPassword, verifyPassword } from "./auth";
+import { getContext } from "./context";
+import { RULES, checkPassword, hashToken, limitClear, limitHit, limitStatus, newToken, securityReady } from "./security";
 import { notifyBorrower, pushConfigured, vapidPublicKey, saveSubscription, removeSubscription, subscriptionState, type PushPayload } from "./push";
 import {
   MONTHS, round2, day0, today, fmtDate, peso, monthsBetween,
@@ -44,10 +46,11 @@ async function logEmail({ loanId, borrowerName, to, cc, type, subject, result, h
       resend_id: result.id || "",
     };
     // The body is kept so the Email log can show exactly what was sent. A password-reset email
-    // carries the new PIN in plain text, so its body is never stored.
-    const keepBody = html && type !== "reset_pin";
+    // carries a live link, so its body is never stored.
+    const keepBody = html && type !== "reset_pin" && type !== "reset_link";
     const withBody = { ...row };
-    if (keepBody) withBody.body_html = String(html);
+    // A set-password link carries a live one-time token; keep the email as sent but never the token itself.
+    if (keepBody) withBody.body_html = String(html).replace(/(\/reset#t=)[A-Za-z0-9_-]+/g, "$1\u2022\u2022\u2022\u2022");
     if (attachments && attachments.length) withBody.attachment_names = attachments.map((a: any) => a.filename).join(" | ");
     const { error } = await db().from("email_log").insert(withBody);
     // Until email-log-body.sql has been run the new columns don't exist; still record the send.
@@ -78,6 +81,11 @@ async function getConfig() {
   return cfg;
 }
 async function saveConfig(patch: any) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return { success: false, msg: "Nothing to save." };
+  for (const k of Object.keys(patch)) {
+    if (!/^[A-Z][A-Z0-9_]{1,60}$/.test(k)) return { success: false, msg: `"${k.slice(0, 40)}" is not a valid setting name.` };
+    if (String(patch[k] ?? "").length > 4000) return { success: false, msg: `The value for ${k} is too long.` };
+  }
   const rows = Object.keys(patch).map((key) => ({ key, value: String(patch[key] ?? "") }));
   const { error } = await db().from("config").upsert(rows, { onConflict: "key" });
   return error ? { success: false, msg: error.message } : { success: true };
@@ -119,96 +127,166 @@ async function bankByName(name: string) {
 
 /* ---------------- users / auth ---------------- */
 
-/** Portal PINs are 4 digits, so they are only safe together with the lockout below.
- *  Random, and never an obvious one (1234, 0000, 1111, 1212, 4321 ...). */
-function isWeakPin(p: any) {
-  if (/^(\d)\1{3}$/.test(p) || /^(\d\d)\1$/.test(p)) return true;
-  return ["0123", "1234", "2345", "3456", "4567", "5678", "6789", "3210", "4321", "5432", "6543", "7654", "8765", "9876", "2580", "1004"].includes(p);
-}
-function randomPin() {
-  const crypto = (require("crypto") as typeof import("crypto"));
-  for (;;) {
-    const p = String(crypto.randomInt(0, 10000)).padStart(4, "0");
-    if (!isWeakPin(p)) return p;
-  }
-}
+/*
+ * Sign-in protection (details in lib/security.ts and security-phase1.sql):
+ *  - 5 wrong passwords lock ONE ACCOUNT, 20 wrong passwords lock ONE IP ADDRESS. Locks last 15 minutes, then 1 h, 4 h, 16 h, 24 h
+ *    for repeat offenders, which is what makes old 4-digit PINs safe to keep.
+ *  - Unknown emails are counted and answered exactly like real ones, so the lockout cannot be used to find out who has an account.
+ *  - Nobody is ever emailed a password or PIN. Resets and first-time setup send a link with a random one-time token that is
+ *    stored only as a hash, expires, and works once.
+ *  - Changing a password, changing a role/email, or deactivating an account signs that account out everywhere (session_version).
+ */
+const RESET_LINK_MINUTES = 60, SETUP_LINK_MINUTES = 72 * 60;
+const LOCKED_MSG = (m: number) => `Too many wrong attempts. Try again in ${m} minute${m === 1 ? "" : "s"}, or use Forgot password.`;
+let _dummyHash = "";
+/** A password check always costs the same time, whether or not the account exists. */
+const dummyHash = () => _dummyHash || (_dummyHash = hashPassword(require("crypto").randomBytes(16).toString("hex")));
+const randomUnusableHash = () => hashPassword(require("crypto").randomBytes(32).toString("hex"));
 
-/* Lockout: 5 wrong passwords for an account locks it for 15 minutes (counting restarts after 30 quiet
- * minutes). Stored in login_attempts (login-lockout.sql). If that table has not been created yet the
- * checks quietly do nothing, so sign-in keeps working -- but run the SQL: without the lockout a 4-digit
- * PIN can be guessed. Resets for the same account are limited to 3 an hour. */
-const LOGIN_MAX_FAILS = 5, LOGIN_LOCK_MIN = 15, LOGIN_FAIL_MEMORY_MIN = 30, RESET_MAX_PER_HOUR = 3;
-async function attemptRow(email: string) {
-  try { const { data, error } = await db().from("login_attempts").select("*").eq("email", email).maybeSingle(); return error ? null : data || null; }
-  catch (e) { return null; }
+async function userByEmail(email: string) {
+  const { data } = await db().from("users").select("*").eq("email", norm(email)).maybeSingle();
+  return data || null;
 }
-async function saveAttempt(email: string, existing: any, patch: any) {
+/** Signs the account out everywhere. Tolerates the column not existing yet (security-phase1.sql not run). */
+async function revokeSessions(userId: any) {
   try {
-    if (existing) await db().from("login_attempts").update(patch).eq("email", email);
-    else await db().from("login_attempts").insert({ email, ...patch });
-  } catch (e) { /* table missing: no lockout, sign-in still works */ }
+    const { data: u } = await db().from("users").select("*").eq("id", userId).maybeSingle();
+    if (!u) return;
+    const { error } = await db().from("users").update({ session_version: (Number(u.session_version) || 0) + 1 }).eq("id", userId);
+    if (error) console.error("[security] could not revoke sessions: " + error.message + " (run security-phase1.sql)");
+  } catch (e) { console.error("[security] could not revoke sessions: " + (e && e.message)); }
 }
-function minutesLeft(iso: string) { return Math.max(1, Math.ceil((new Date(iso).getTime() - Date.now()) / 60000)); }
 
 async function validateLogin(email: string, pass: string) {
-  if (!email || !pass) return { success: false };
+  if (typeof email !== "string" || typeof pass !== "string" || !email || !pass || email.length > 254 || pass.length > 200) return { success: false };
   const e = norm(email);
-  const att = await attemptRow(e);
-  if (att && att.locked_until && new Date(att.locked_until).getTime() > Date.now()) {
-    const m = minutesLeft(att.locked_until);
-    return { success: false, locked: true, msg: `Too many wrong attempts. Try again in ${m} minute${m === 1 ? "" : "s"}, or use Forgot password.` };
-  }
-  const { data } = await db().from("users").select("*").eq("email", e).maybeSingle();
-  if (!data) return { success: false };
-  if (!verifyPassword(pass, data.password_hash)) {
-    const recent = att && att.last_failure && (Date.now() - new Date(att.last_failure).getTime()) < LOGIN_FAIL_MEMORY_MIN * 60000;
-    const fails = (recent ? Number(att.failures) || 0 : 0) + 1;
-    const lock = fails >= LOGIN_MAX_FAILS;
-    await saveAttempt(e, att, { failures: lock ? 0 : fails, last_failure: new Date().toISOString(), locked_until: lock ? new Date(Date.now() + LOGIN_LOCK_MIN * 60000).toISOString() : null });
-    if (lock) return { success: false, locked: true, msg: `Too many wrong attempts. Try again in ${LOGIN_LOCK_MIN} minutes, or use Forgot password.` };
+  const ip = getContext().ip || "unknown";
+  if (!(await securityReady())) return { success: false, msg: "Sign-in is temporarily unavailable. Please try again later." };
+  const acctKey = `login:acct:${e}`, ipKey = `login:ip:${ip}`;
+  const [a, i] = await Promise.all([limitStatus(acctKey), limitStatus(ipKey)]);
+  if (a.locked || i.locked) return { success: false, locked: true, msg: LOCKED_MSG(Math.max(a.minutes, i.minutes)) };
+
+  const user = await userByEmail(e);
+  const good = verifyPassword(pass, user ? user.password_hash : dummyHash()) && !!user && user.active !== false;
+  if (!good) {
+    const [ra, ri] = await Promise.all([limitHit(acctKey, RULES.loginAcct), limitHit(ipKey, RULES.loginIp)]);
+    if (ra.locked || ri.locked) return { success: false, locked: true, msg: LOCKED_MSG(Math.max(ra.minutes, ri.minutes)) };
     return { success: false };
   }
-  if (att && (att.failures || att.locked_until)) await saveAttempt(e, att, { failures: 0, last_failure: null, locked_until: null });
-  return { success: true, email: data.email, role: data.role };
+  await limitClear(acctKey);
+  return { success: true, email: user.email, role: user.role, sv: Number(user.session_version) || 0 };
 }
-async function changeUserPassword(email: string, newPass: string) {
+
+/** Asks a signed-in person to type their own password again before something sensitive. */
+async function reauthenticate(actorEmail: string | undefined, password: any): Promise<string | null> {
+  if (!actorEmail) return "Not allowed.";
+  if (typeof password !== "string" || !password) return "Enter your password to confirm.";
+  const key = `reauth:acct:${actorEmail}`;
+  const st = await limitStatus(key);
+  if (st.locked) return `Too many wrong passwords. Try again in ${st.minutes} minute${st.minutes === 1 ? "" : "s"}.`;
+  const u = await userByEmail(actorEmail);
+  if (!u || u.active === false || !verifyPassword(password, u.password_hash)) {
+    await limitHit(key, RULES.reauth);
+    return "That password is not right.";
+  }
+  await limitClear(key);
+  return null;
+}
+
+async function changeUserPassword(email: string, newPass: string, currentPass?: string) {
   if (!email) return "Error: No email provided.";
-  const { error } = await db().from("users").update({ password_hash: hashPassword(newPass) }).eq("email", norm(email));
-  return error ? "Error: " + error.message : "Success";
+  const user = await userByEmail(email);
+  if (!user) return "Error: Account not found.";
+  const bad = await reauthenticate(user.email, currentPass);
+  if (bad) return "Error: " + (bad === "That password is not right." ? "Your current password is wrong." : bad);
+  const weak = checkPassword(newPass, user);
+  if (weak) return "Error: " + weak;
+  if (verifyPassword(newPass, user.password_hash)) return "Error: Choose a different password than your current one.";
+  const { error } = await db().from("users").update({ password_hash: hashPassword(newPass) }).eq("id", user.id);
+  if (error) return "Error: " + error.message;
+  await revokeSessions(user.id);   // every other device is signed out; the route re-signs this one
+  return "Success";
 }
-const RESET_SENT = { success: true, msg: "If that email has an account, a new PIN is on its way." };
+
+/** Creates a one-time link token for an account (older unused ones stop working). Returns the token, or null if it could not be saved. */
+async function issueLinkToken(user: any, purpose: "reset" | "setup", minutes: number): Promise<string | null> {
+  try {
+    const { data: old } = await db().from("password_resets").select("*").eq("user_id", user.id);
+    const nowIso = new Date().toISOString();
+    for (const r of old || []) if (!r.used_at) await db().from("password_resets").update({ used_at: nowIso }).eq("id", r.id);
+    const { token, hash } = newToken();
+    const { error } = await db().from("password_resets").insert({
+      user_id: user.id, email: user.email, token_hash: hash, purpose,
+      expires_at: new Date(Date.now() + minutes * 60000).toISOString(), created_at: nowIso,
+    });
+    if (error) throw new Error(error.message);
+    return token;
+  } catch (err) {
+    console.error("[security] could not create a reset token: " + (err && err.message) + " (run security-phase1.sql)");
+    return null;
+  }
+}
+const siteBase = (cfg: Config) => String(cfg.PORTAL_URL || process.env.NEXT_PUBLIC_SITE_URL || "https://reycredits.com").trim().replace(/\/+$/, "");
+/** The link goes after "#" so the token is never sent to a server, a log or a referrer. */
+const linkFor = (cfg: Config, token: string) => `${siteBase(cfg)}/reset#t=${token}`;
+
+const RESET_SENT = { success: true, msg: "If that email has an account, a reset link is on its way." };
 async function resetPasswordToDefault(email: string) {
-  if (!email) return { success: false, msg: "Enter your email address." };
+  if (typeof email !== "string" || !email.trim() || email.length > 254) return { success: false, msg: "Enter your email address." };
   const e = norm(email);
-  const { data: user } = await db().from("users").select("*").eq("email", e).maybeSingle();
-  if (!user) return RESET_SENT;                      // same answer whether or not the account exists
-  // At most 3 resets an hour per account, so this cannot be used to keep overwriting someone's password.
-  const att = await attemptRow(e);
-  const windowOpen = att && att.reset_window_start && (Date.now() - new Date(att.reset_window_start).getTime()) < 3600000;
-  const used = windowOpen ? Number(att.resets) || 0 : 0;
-  if (used >= RESET_MAX_PER_HOUR) return { success: false, msg: "Too many reset requests. Please try again in an hour." };
-  await saveAttempt(e, att, { resets: used + 1, reset_window_start: windowOpen ? att.reset_window_start : new Date().toISOString() });
-  // Admin passwords are never reset by email (anyone who knew the address could otherwise attack the admin login).
+  const ip = getContext().ip || "unknown";
+  const [a, i] = await Promise.all([limitStatus(`reset:acct:${e}`), limitStatus(`reset:ip:${ip}`)]);
+  if (a.locked || i.locked) return { success: false, msg: "Too many reset requests. Please try again later." };
+  // Counted for every address, real or not, so the answer never depends on whether the account exists.
+  await Promise.all([limitHit(`reset:acct:${e}`, RULES.resetAcct), limitHit(`reset:ip:${ip}`, RULES.resetIp)]);
+  const user = await userByEmail(e);
+  // Admin passwords are never reset by email (anyone who knew the address could otherwise go after the admin login).
   // The owner changes it in the Supabase table editor, or signs in and uses Change password.
-  if (user.role === "ADMIN") return RESET_SENT;
-  await setPinAndEmail(user, { forced: false });
-  await saveAttempt(e, await attemptRow(e), { failures: 0, last_failure: null, locked_until: null });
+  if (!user || user.role === "ADMIN" || user.active === false) return RESET_SENT;
+  await sendAccessLink(user, { purpose: "reset" });
   return RESET_SENT;
 }
-/** Sets a fresh random PIN and emails it. The PIN itself is never stored in the email log. */
-async function setPinAndEmail(user: any, { forced }: { forced?: boolean }) {
-  const pin = randomPin();
-  await db().from("users").update({ password_hash: hashPassword(pin) }).eq("id", user.id);
+
+/** Emails a one-time set-your-password link. The link, not a password, is all that is ever sent. */
+async function sendAccessLink(user: any, { purpose, forced }: { purpose: "reset" | "setup"; forced?: boolean }) {
+  const minutes = purpose === "setup" || forced ? SETUP_LINK_MINUTES : RESET_LINK_MINUTES;
+  const token = await issueLinkToken(user, purpose, minutes);
+  if (!token) return { sent: false, link: null as string | null };
   const { data: borrower } = await db().from("borrowers").select("name").eq("email", user.email).maybeSingle();
   const cfg = await getConfig();
+  const link = linkFor(cfg, token);
   try {
     const { sendMail } = (require("./mailer") as typeof import("./mailer"));
     const templates = (require("./email-templates") as typeof import("./email-templates"));
-    const mail = templates.resetPinEmail(cfg, { name: borrower?.name, email: user.email, pin, forced });
+    const mail = templates.resetLinkEmail(cfg, { name: borrower?.name, email: user.email, link, forced, hours: Math.round(minutes / 60) });
     const result = await sendMail({ to: user.email, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
-    await logEmail({ borrowerName: borrower?.name, to: user.email, type: "reset_pin", subject: mail.subject, result });
-    return { pin, sent: !!(result && result.success) };
-  } catch (err) { return { pin, sent: false }; }
+    await logEmail({ borrowerName: borrower?.name, to: user.email, type: "reset_link", subject: mail.subject, result });
+    return { sent: !!(result && result.success), link };
+  } catch (err) { return { sent: false, link }; }
+}
+
+/** Finishes a reset or first-time setup: the person arrives from the emailed link and chooses a new password. */
+async function completePasswordReset(token: string, newPassword: string) {
+  const INVALID = { success: false, msg: "This link is not valid any more. Ask for a new one from the sign-in page." };
+  const ip = getContext().ip || "unknown";
+  const st = await limitStatus(`token:ip:${ip}`);
+  if (st.locked) return { success: false, msg: "Too many attempts. Please try again later." };
+  if (typeof token !== "string" || token.length < 20 || token.length > 200) { await limitHit(`token:ip:${ip}`, RULES.tokenIp); return INVALID; }
+  const hash = hashToken(token);
+  const { data: row } = await db().from("password_resets").select("*").eq("token_hash", hash).maybeSingle();
+  if (!row || row.used_at || new Date(row.expires_at).getTime() <= Date.now()) { await limitHit(`token:ip:${ip}`, RULES.tokenIp); return INVALID; }
+  const { data: user } = await db().from("users").select("*").eq("id", row.user_id).maybeSingle();
+  if (!user || user.active === false || user.role === "ADMIN") { await limitHit(`token:ip:${ip}`, RULES.tokenIp); return INVALID; }
+  const weak = checkPassword(newPassword, user);
+  if (weak) return { success: false, msg: weak };            // the link stays valid so they can try again
+  // Claim the token first. Only one of two simultaneous requests can win this update.
+  const { data: won } = await db().from("password_resets").update({ used_at: new Date().toISOString() }).eq("id", row.id).is("used_at", null).select("id");
+  if (!won || !won.length) return INVALID;
+  const { error } = await db().from("users").update({ password_hash: hashPassword(newPassword) }).eq("id", user.id);
+  if (error) return { success: false, msg: "Couldn't save the new password. Ask for a new link and try again." };
+  await revokeSessions(user.id);
+  await limitClear(`login:acct:${norm(user.email)}`);
+  return { success: true, msg: "Your password is set. You can sign in now." };
 }
 
 /** Borrowers still on the old default password 1234 (the only weak password this app ever handed out). */
@@ -220,14 +298,18 @@ async function auditWeakPasswords() {
   const nameBy = new Map((bs || []).map((b: any) => [norm(b.email), b.name]));
   return { success: true, count: weak.length, total: (data || []).length, users: weak.map((u: any) => ({ email: u.email, name: nameBy.get(norm(u.email)) || "" })) };
 }
-/** Gives each of those borrowers a random PIN and emails it to them. */
-async function resetWeakPasswords() {
+/** Locks each of those accounts (their old password stops working now) and emails the borrower a link to choose a new one. */
+async function resetWeakPasswords(confirmPassword?: string) {
+  const bad = await reauthenticate(getContext().actor, confirmPassword);
+  if (bad) return { success: false, msg: bad };
   const { data, error } = await db().from("users").select("*").eq("role", "BORROWER");
   if (error) return { success: false, msg: error.message };
-  let done = 0, emailed = 0; const failed = [];
+  let done = 0, emailed = 0; const failed: string[] = [];
   for (const u of data || []) {
     if (!verifyPassword("1234", u.password_hash)) continue;
-    const r = await setPinAndEmail(u, { forced: true });
+    await db().from("users").update({ password_hash: randomUnusableHash() }).eq("id", u.id);
+    await revokeSessions(u.id);
+    const r = await sendAccessLink(u, { purpose: "reset", forced: true });
     done++; if (r.sent) emailed++; else failed.push(u.email);
   }
   return { success: true, changed: done, emailed, failed };
@@ -235,15 +317,72 @@ async function resetWeakPasswords() {
 async function getUsersList() {
   const { data, error } = await db().from("users").select("*").order("email");
   if (error) throw new Error(error.message);
-  return (data || []).map((u: any) => ({ row: u.id, email: u.email, password: "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022", role: u.role }));
+  return (data || []).map((u: any) => ({ row: u.id, email: u.email, password: "••••••••", role: u.role, active: u.active !== false }));
 }
+/**
+ * Admin edits to a sign-in account. Any change needs the admin's own password again (d.confirmPassword), a new password must
+ * pass the password rules, the last active admin can't be removed, and nobody can demote or deactivate themselves.
+ * Every change signs that account out everywhere.
+ */
 async function updateUserAdmin(row: any, d: any) {
+  d = d || {};
+  const actor = getContext().actor;
+  const { data: target } = await db().from("users").select("*").eq("id", row).maybeSingle();
+  if (!target) return { success: false, msg: "Account not found." };
   const patch: Record<string, any> = {};
-  if (d.email) patch.email = norm(d.email);
-  if (d.password) patch.password_hash = hashPassword(d.password);
-  if (d.role) patch.role = d.role;
+  if (d.email !== undefined && d.email !== "" && norm(d.email) !== norm(target.email)) {
+    const ne = norm(d.email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ne) || ne.length > 254) return { success: false, msg: "That email address doesn't look right." };
+    if (await userByEmail(ne)) return { success: false, msg: "Another account already uses that email." };
+    patch.email = ne;
+  }
+  if (d.password) {
+    const weak = checkPassword(d.password, { email: patch.email || target.email, role: patch.role || target.role });
+    if (weak) return { success: false, msg: weak };
+    patch.password_hash = hashPassword(d.password);
+  }
+  if (d.role !== undefined && d.role !== target.role) {
+    if (d.role !== "ADMIN" && d.role !== "BORROWER") return { success: false, msg: "Role must be ADMIN or BORROWER." };
+    patch.role = d.role;
+  }
+  if (d.active !== undefined && (d.active !== false) !== (target.active !== false)) {
+    if (typeof d.active !== "boolean") return { success: false, msg: "Active must be true or false." };
+    patch.active = d.active;
+  }
+  if (!Object.keys(patch).length) return { success: false, msg: "Nothing to change." };
+
+  const bad = await reauthenticate(actor, d.confirmPassword);
+  if (bad) return { success: false, msg: bad };
+
+  const losesAdmin = target.role === "ADMIN" && (patch.role === "BORROWER" || patch.active === false);
+  if (losesAdmin) {
+    if (actor && norm(actor) === norm(target.email)) return { success: false, msg: "You can't demote or deactivate your own account. Ask another admin." };
+    const { data: admins } = await db().from("users").select("*").eq("role", "ADMIN");
+    const others = (admins || []).filter((u: any) => u.id !== target.id && u.active !== false);
+    if (!others.length) return { success: false, msg: "That would leave no active admin. Make another admin first." };
+  }
   const { error } = await db().from("users").update(patch).eq("id", row);
-  return error ? { success: false, msg: error.message } : { success: true };
+  if (error) return { success: false, msg: error.message };
+  await revokeSessions(row);
+  return { success: true };
+}
+
+/** What the owner still has to do for the security features to be fully on. Admin only. */
+async function getSecurityStatus() {
+  const probe = async (table: string, cols: string) => { try { const { error } = await db().from(table).select(cols).limit(1); return !error; } catch (e) { return false; } };
+  const rateLimits = await probe("rate_limits", "key");
+  const resets = await probe("password_resets", "id");
+  const sessionCols = await probe("users", "session_version,active");
+  const missing: string[] = [];
+  if (!rateLimits) missing.push("rate_limits");
+  if (!resets) missing.push("password_resets");
+  if (!sessionCols) missing.push("users.session_version / users.active");
+  return {
+    success: true, ok: missing.length === 0, missing,
+    enforced: process.env.REQUIRE_SECURITY_MIGRATION === "1",
+    sessionSecretOk: String(process.env.SESSION_SECRET || "").length >= 32,
+    cronSecretOk: !!process.env.CRON_SECRET,
+  };
 }
 
 /* ---------------- data loading helpers ---------------- */
@@ -715,12 +854,13 @@ async function addNewBorrower(d: any) {
     const pr = await savePenaltyRate(loan.id, d, null);
     const bc = await saveBankCost(loan.id, d, null);
 
-    // A random 4-digit PIN for every borrower (the form no longer offers a password, and nothing is hard-coded).
-    const pin = randomPin();
-    await db().from("users").insert({ email: email, password_hash: hashPassword(pin), role: "BORROWER" });
+    // The borrower gets a login nobody knows the password of; the welcome email carries a one-time link to choose their own.
+    await db().from("users").insert({ email: email, password_hash: randomUnusableHash(), role: "BORROWER" });
 
-    try { await sendWelcomeEmailWithPin(loan.id, pin); } catch (e) { /* loan is saved either way */ }
-    return { success: true, msg: "Borrower saved. Welcome email sent." + (lf.ok ? "" : " " + lf.msg) + (pr.ok ? "" : " " + pr.msg) + (bc.ok ? "" : " " + bc.msg), rowIndex: loan.id, pin };
+    let welcomed = "";
+    try { welcomed = await sendWelcomeEmail(loan.id); } catch (e) { /* loan is saved either way */ }
+    const emailed = /^\u2705/.test(welcomed);
+    return { success: true, msg: "Borrower saved. " + (emailed ? "Welcome email with a set-password link sent." : "The welcome email did not go out \u2014 use Resend welcome on the loan page.") + (lf.ok ? "" : " " + lf.msg) + (pr.ok ? "" : " " + pr.msg) + (bc.ok ? "" : " " + bc.msg), rowIndex: loan.id, setupSent: emailed };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
@@ -1299,7 +1439,7 @@ async function getEmailLogEntry(id: any) {
     if (!data) return { success: false, msg: "Log entry not found." };
     return {
       success: true, entry: { ...emailLogEntry(data), html: data.body_html || "", bodyStored: !!data.body_html,
-        bodySkipped: data.email_type === "reset_pin" },
+        bodySkipped: data.email_type === "reset_pin" || data.email_type === "reset_link" },
     };
   } catch (e) { return { success: false, msg: e.message }; }
 }
@@ -1329,10 +1469,8 @@ async function fixLoanAmortizations() {
 
 /* ---------------- emails ---------------- */
 
-/** Re-sending the welcome note cannot show the PIN (only its hash is stored), so it points to the first email
- *  and to Forgot password instead of changing anyone's password. */
-async function sendWelcomeEmail(rowIndex: number) { return sendWelcomeEmailWithPin(rowIndex, null); }
-async function sendWelcomeEmailWithPin(rowIndex: number, pin: string | null) {
+/** Sends the welcome email with the agreement and a fresh one-time link to set a password (earlier links stop working). */
+async function sendWelcomeEmail(rowIndex: number) {
   try {
     const { sendMail } = (require("./mailer") as typeof import("./mailer"));
     const templates = (require("./email-templates") as typeof import("./email-templates"));
@@ -1340,13 +1478,19 @@ async function sendWelcomeEmailWithPin(rowIndex: number, pin: string | null) {
     const cfg = await getConfig();
     const loanRow = await loanWithBorrower(rowIndex);
     if (!loanRow) return "\u274C Loan not found.";
-    const html = templates.welcomeEmail(loanCfg(cfg, loanRow), { name: loanRow.borrowers.name, email: loanRow.borrowers.email, loanName: loanRow.loan_name, pin });
+    let link: string | null = null;
+    const account = await userByEmail(loanRow.borrowers.email);
+    if (account && account.role === "BORROWER" && account.active !== false) {
+      const token = await issueLinkToken(account, "setup", SETUP_LINK_MINUTES);
+      if (token) link = linkFor(cfg, token);
+    }
+    const html = templates.welcomeEmail(loanCfg(cfg, loanRow), { name: loanRow.borrowers.name, email: loanRow.borrowers.email, loanName: loanRow.loan_name, link, hours: SETUP_LINK_MINUTES / 60 });
     const banksById = await allBanksById();
     const bank = loanRow.bank_id ? banksById.get(loanRow.bank_id) : null;
     const pdf = await renderAgreementPdf(loanCfg(cfg, loanRow), loanRow, bank);
     const attachments = [{ filename: `Loan Agreement - ${loanRow.borrowers.name}.pdf`, content: pdf, contentType: "application/pdf" }];
     const res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME, attachments });
-    await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "welcome", subject: html.subject, result: res, html: (pin ? templates.welcomeEmail(loanCfg(cfg, loanRow), { name: loanRow.borrowers.name, email: loanRow.borrowers.email, loanName: loanRow.loan_name, pin: "\u2022\u2022\u2022\u2022" }).html : html.html), attachments });
+    await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "welcome", subject: html.subject, result: res, html: html.html, attachments });
     return res.success ? `\u2705 Welcome email sent to ${loanRow.borrowers.name}` : `\u274C ${res.msg}`;
   } catch (e) { return `\u274C ${e.message}`; }
 }
@@ -1744,7 +1888,7 @@ async function runMonthlyStatements(opts: any) {
 export {
   getConfig, saveConfig, resetConfigToDefaults,
   setBankCost, getBankList, addBankEntry, updateBankEntry, deleteBankEntry,
-  validateLogin, changeUserPassword, resetPasswordToDefault, auditWeakPasswords, resetWeakPasswords, getUsersList, updateUserAdmin,
+  validateLogin, changeUserPassword, resetPasswordToDefault, completePasswordReset, auditWeakPasswords, resetWeakPasswords, getUsersList, updateUserAdmin, getSecurityStatus,
   getAdminBorrowerList, getAdminBorrowerDetail, getBorrowerData, getBorrowerPersonalDetails, getPortalInfo,
   addNewBorrower, addLoanToExistingBorrower, updateBorrower, deleteBorrower,
   recordPayment, sendPaymentReceipt,

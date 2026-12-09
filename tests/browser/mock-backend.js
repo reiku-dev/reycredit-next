@@ -59,7 +59,7 @@ const tables = {
     { id: 2, email: "maria@example.com", password_hash: bcrypt.hashSync("4821", 10), role: "BORROWER" },
     { id: 3, email: "liza@example.com", password_hash: bcrypt.hashSync("5937", 10), role: "BORROWER" },
   ],
-  email_log: [], login_attempts: [], push_subscriptions: [], profile_requests: [],
+  email_log: [], login_attempts: [], rate_limits: [], password_resets: [], push_subscriptions: [], profile_requests: [],
   config: [
     { key: "COMPANY_NAME", value: "Rey Credit" }, { key: "PENALTY_RATE", value: "3" }, { key: "SUPPORT_EMAIL", value: "support@reycredit.test" },
     { key: "SUPPORT_PHONE", value: "0917 123 4567" }, { key: "COMPANY_ADDR", value: "Rizal, Philippines" }, { key: "LENDER_NAME", value: "Rey F. Pedrabuena" },
@@ -88,8 +88,21 @@ http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/token") {
     const role = url.searchParams.get("role") || "ADMIN";
     const email = url.searchParams.get("email") || (role === "ADMIN" ? "admin@example.com" : "maria@example.com");
-    const token = await new SignJWT({ email, role, sub: 1 }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("1d").sign(key);
+    const token = await new SignJWT({ email, role, sub: email, sv: 0 }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("1d").sign(key);
     return res.end(JSON.stringify({ token }));
+  }
+  // The app server checks every session against the users table (sessions are revocable). It is pointed here as if this
+  // were Supabase, and only the users table is served; every other table answers "not found" like a missing one would.
+  if (req.method === "GET" && url.pathname.startsWith("/rest/v1/")) {
+    const tbl = url.pathname.slice("/rest/v1/".length);
+    if (tbl !== "users") { res.statusCode = 404; return res.end(JSON.stringify({ code: "PGRST205", message: "Could not find the table", details: null, hint: null })); }
+    let rows = tables.users;
+    for (const [k, v] of url.searchParams) if (typeof v === "string" && v.startsWith("eq.")) rows = rows.filter((r) => String(r[k]) === v.slice(3));
+    if (String(req.headers.accept || "").includes("vnd.pgrst.object")) {
+      if (rows.length !== 1) { res.statusCode = 406; return res.end(JSON.stringify({ code: "PGRST116", message: "JSON object requested, multiple (or no) rows returned", details: "", hint: null })); }
+      return res.end(JSON.stringify(rows[0]));
+    }
+    return res.end(JSON.stringify(rows));
   }
   if (req.method === "POST" && url.pathname === "/rpc") {
     let body = "";
