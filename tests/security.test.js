@@ -228,6 +228,8 @@ const user = (email) => tables.users.find((u) => u.email === email);
   const H = (o) => ({ get: (k) => o[k.toLowerCase()] ?? null });
   check("same-origin JSON POST is allowed", sec.sameOriginOk(H({ "content-type": "application/json", origin: "https://reycredits.com", host: "reycredits.com" })));
   check("a POST from another site is blocked", !sec.sameOriginOk(H({ "content-type": "application/json", origin: "https://evil.example", host: "reycredits.com" })));
+  check("sign-out from our own page works without a JSON body", sec.sameOriginOk(H({ origin: "https://reycredits.com", host: "reycredits.com", "sec-fetch-site": "same-origin" }), { requireJson: false }));
+  check("...but another site still can't sign people out", !sec.sameOriginOk(H({ origin: "https://evil.example", host: "reycredits.com" }), { requireJson: false }) && !sec.sameOriginOk(H({ "sec-fetch-site": "cross-site", host: "reycredits.com" }), { requireJson: false }));
   check("cross-site fetch metadata is blocked", !sec.sameOriginOk(H({ "content-type": "application/json", "sec-fetch-site": "cross-site", host: "reycredits.com" })));
   check("a plain form post (not JSON) is blocked", !sec.sameOriginOk(H({ "content-type": "text/plain", origin: "https://reycredits.com", host: "reycredits.com" })));
   check("the www and vercel hosts work when they are the host being visited", sec.sameOriginOk(H({ "content-type": "application/json", origin: "https://www.reycredits.com", host: "www.reycredits.com" })));

@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
 import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { setUnauthorizedHandler } from "@/lib/client/rpc";
 
@@ -33,16 +34,22 @@ export function useSession(): SessionInfo {
 }
 
 export function useSignOut() {
-  const router = useRouter();
   const qc = useQueryClient();
   return React.useCallback(async () => {
+    let ok = false;
     try {
-      await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
+      const res = await fetch("/api/logout", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}" });
+      ok = res.ok;
     } catch {
-      /* the cookie is cleared server-side; navigating away is enough */
+      /* offline */
+    }
+    if (!ok) {
+      // the session cookie is still there: say so instead of bouncing back into the portal
+      toast.error("Couldn't sign out", { description: "Check your connection and try again." });
+      return;
     }
     qc.clear();
-    router.replace("/");
-    router.refresh();
-  }, [qc, router]);
+    // a full page load, so nothing from the signed-in session stays in memory
+    window.location.replace("/");
+  }, [qc]);
 }

@@ -147,9 +147,9 @@ export function clientIp(headers: { get(name: string): string | null }): string 
  * CSRF guard for the cookie-authenticated POST routes. Browsers always tell us where a POST came from: reject it when it came
  * from another site, and require a JSON body (a plain HTML form cannot send one).
  */
-export function sameOriginOk(headers: { get(name: string): string | null }): boolean {
+export function sameOriginOk(headers: { get(name: string): string | null }, opts?: { requireJson?: boolean }): boolean {
   const ct = String(headers.get("content-type") || "").toLowerCase();
-  if (!ct.startsWith("application/json")) return false;
+  if (opts?.requireJson !== false && !ct.startsWith("application/json")) return false;
   const site = headers.get("sec-fetch-site");
   if (site && site !== "same-origin" && site !== "none") return false;
   const origin = headers.get("origin");

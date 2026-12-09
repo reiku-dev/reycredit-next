@@ -94,9 +94,9 @@ Database (additive only; no row is changed or deleted): `users.session_version`,
 | Check | Result |
 |---|---|
 | `npx tsc --noEmit` | clean (0 errors) |
-| `npm test` | exit 0 — **30 test files, 805 PASS lines, 0 FAIL** (includes `security` 68, `integrity` 56, `cashflow` 77, `notifications` 52, `reconciliation` 59, `performance` 31, `site` 11, plus every pre-existing engine/schedule/penalty/waiver/statement test) |
+| `npm test` | exit 0 — **30 test files, 807 PASS lines, 0 FAIL** (includes `security` 68, `integrity` 56, `cashflow` 77, `notifications` 52, `reconciliation` 59, `performance` 31, `site` 11, plus every pre-existing engine/schedule/penalty/waiver/statement test) |
 | `next build` | succeeded (Next 14.2.35; middleware 26.7 kB) |
-| `python3 tests/browser/ui.test.py` (real Chromium against the built app) | exit 0 — **137 checks PASS, 0 FAIL** |
+| `python3 tests/browser/ui.test.py` (real Chromium against the built app) | exit 0 — **143 checks PASS, 0 FAIL** (now includes clicking Sign out as borrower and admin) |
 | `npm audit --omit=dev` | 3 remaining, all need major upgrades: Next (critical, fixed only in 15.5+/16), PostCSS inside Next (high), zod (high) — see §6 |
 
 What these tests do **not** cover: a real Supabase database (they use an in-memory fake that behaves like the Supabase client, including the
@@ -300,3 +300,14 @@ portal layouts (`noindex`), `lib/functions.ts` (Portal link fallback, status che
 restore into a new project then switch two Vercel variables, a quarterly restore drill, and what lives outside the database.
 
 Tests actually run: see §5 (final numbers).
+
+## 15. Fix after Phase 6: Sign out did nothing (bug introduced in Phase 1)
+
+Reported by you: pressing **Sign out** went straight back to the portal.
+Cause: the Phase 1 same-origin check (S7) made every POST require a JSON content type, including `/api/logout`; the Sign out button sent no
+content type, so the server refused it (403), the session cookie stayed, and the app's jump to `/` sent you back into the portal. The browser
+tests never pressed Sign out, so this was missed.
+Fix: `/api/logout` still only accepts calls from the site's own pages (Origin / Sec-Fetch-Site), but no longer needs a JSON body; the button
+sends JSON anyway, checks the answer, does a full page load to the sign-in page, and says "Couldn't sign out" instead of silently bouncing if it
+ever fails. New checks: `security.test.js` (+2) and the browser test now signs out as a borrower and as an admin and confirms the cookie is gone
+and `/portal` / `/admin` ask for a new sign-in. No other call had the same problem (`/api/rpc` already sends JSON).

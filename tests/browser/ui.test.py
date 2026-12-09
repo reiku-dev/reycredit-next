@@ -469,6 +469,22 @@ try:
         shot(page, "30-portfolio-risk")
         ctx.close()
 
+        # ---- Sign out really signs out (borrower and admin) ----
+        for cookie, start, button, who in [(token("BORROWER", "liza@example.com"), "/portal", "button:has-text('Sign out')", "borrower"), (admin_cookie, "/admin", None, "admin")]:
+            ctx, page = session(cookie)
+            page.goto(base + start); page.wait_for_load_state("networkidle")
+            if button:
+                page.click(button)
+            else:
+                page.locator("button:has-text('admin')").last.click(); page.click("text=Sign out")
+            page.wait_for_url(lambda u: u.rstrip("/") == base.rstrip("/") or u.startswith(base + "/?"), timeout=15000)
+            page.wait_for_selector("input[type=password]", timeout=15000)
+            check(f"{who}: Sign out lands on the sign-in page", "/portal" not in page.url and "/admin" not in page.url, page.url)
+            check(f"{who}: the session cookie is gone", not any(c["name"] == "rc_session" and c["value"] for c in ctx.cookies()), str(ctx.cookies()))
+            page.goto(base + start); page.wait_for_load_state("domcontentloaded")
+            check(f"{who}: going back to {start} needs a new sign-in", page.locator("input[type=password]").count() == 1, page.url)
+            ctx.close()
+
         # ---- Phase 6: one public address, canonical and Open Graph ----
         ctx, page = session(None)
         page.goto(base + "/"); page.wait_for_load_state("domcontentloaded")
