@@ -3,7 +3,7 @@ import { LegalPage, H2, UL } from "@/components/app/legal-page";
 import { publicCompany } from "@/lib/public-config";
 
 export const dynamic = "force-dynamic";
-export const metadata: Metadata = { title: "Privacy Policy" };
+export const metadata: Metadata = { title: "Privacy Policy", alternates: { canonical: "/privacy" }, openGraph: { url: "/privacy", title: "Privacy Policy · Rey Credit" } };
 
 export default async function PrivacyPage() {
   const c = await publicCompany();

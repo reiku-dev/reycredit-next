@@ -59,7 +59,7 @@ const tables = {
     { id: 2, email: "maria@example.com", password_hash: bcrypt.hashSync("4821", 10), role: "BORROWER" },
     { id: 3, email: "liza@example.com", password_hash: bcrypt.hashSync("5937", 10), role: "BORROWER" },
   ],
-  email_log: [], login_attempts: [], rate_limits: [], password_resets: [], audit_log: [], cash_entries: [], notification_prefs: [], notification_log: [], push_subscriptions: [], profile_requests: [],
+  email_log: [], login_attempts: [], rate_limits: [], password_resets: [], audit_log: [], cash_entries: [], notification_prefs: [], notification_log: [], payment_submissions: [], push_subscriptions: [], profile_requests: [],
   config: [
     { key: "COMPANY_NAME", value: "Rey Credit" }, { key: "PENALTY_RATE", value: "3" }, { key: "SUPPORT_EMAIL", value: "support@reycredit.test" },
     { key: "SUPPORT_PHONE", value: "0917 123 4567" }, { key: "COMPANY_ADDR", value: "Rizal, Philippines" }, { key: "LENDER_NAME", value: "Rey F. Pedrabuena" },

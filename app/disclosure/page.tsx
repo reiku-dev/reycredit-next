@@ -4,7 +4,7 @@ import { chargeExample } from "@/lib/disclosure";
 import { publicCompany } from "@/lib/public-config";
 
 export const dynamic = "force-dynamic";
-export const metadata: Metadata = { title: "Interest & charges" };
+export const metadata: Metadata = { title: "Interest & charges", alternates: { canonical: "/disclosure" }, openGraph: { url: "/disclosure", title: "Interest & charges · Rey Credit" } };
 
 const peso = (n: number) => "₱" + n.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const pct = (n: number) => `${n.toLocaleString("en-PH", { maximumFractionDigits: 2 })}%`;

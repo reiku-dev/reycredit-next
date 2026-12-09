@@ -10,6 +10,7 @@ function makeFakeDb(tables) {
     let payload = null;
     let countMode = null;
     let limitN = null;
+    let rangeFrom = null, rangeTo = null;
     let orderBy = null;
 
     function apply(rowsIn) {
@@ -56,6 +57,7 @@ function makeFakeDb(tables) {
       is(col, val) { filters.push({ op: "is", col, val }); return api; },
       order(col, opts) { orderBy = { col, asc: !(opts && opts.ascending === false) }; return api; },
       limit(n) { limitN = n; return api; },
+      range(a, b) { rangeFrom = a; rangeTo = b; return api; },
       insert(obj) { mode = "insert"; payload = obj; return api; },
       update(obj) { mode = "update"; payload = obj; return api; },
       delete() { mode = "delete"; return api; },
@@ -110,6 +112,8 @@ function makeFakeDb(tables) {
         let out = apply(rows).map(hydrate);
         if (orderBy) out = sortRows(out, orderBy);
         if (limitN != null) out = out.slice(0, limitN);
+        if (rangeFrom != null) out = out.slice(rangeFrom, rangeTo + 1);
+        if (tables.__maxRows && rangeFrom == null) out = out.slice(0, tables.__maxRows);   // like Supabase's 1000-row cap
         return resolve({ data: out, error: null, count: countMode ? out.length : undefined });
       },
     };

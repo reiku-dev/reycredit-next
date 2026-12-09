@@ -21,8 +21,10 @@ import {
   TrendingUp,
   Wallet,
   Download,
+  ListChecks,
 } from "lucide-react";
 import { Brand } from "@/components/app/brand";
+import { usePendingSubmissions } from "@/features/admin/reconciliation";
 import { CommandMenu } from "@/components/app/command-menu";
 import { Avatar, ThemeToggle } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
@@ -47,6 +49,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
       { href: "/admin", label: "Overview", icon: LayoutDashboard, exact: true },
       { href: "/admin/borrowers/new", label: "New borrower", icon: PlusCircle },
       { href: "/admin/payments", label: "Record payment", icon: CreditCard },
+      { href: "/admin/reconciliation", label: "Verify payments", icon: ListChecks },
     ],
   },
   {
@@ -93,6 +96,7 @@ export function usePendingRequests() {
 function SidebarNav({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const pending = usePendingRequests().data ?? 0;
+  const toVerify = usePendingSubmissions().data ?? 0;
   return (
     <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-4 scroll-thin" aria-label="Main">
       {NAV.map((group) => (
@@ -116,6 +120,8 @@ function SidebarNav({ onNavigate }: { onNavigate?: () => void }) {
                     {item.label}
                     {item.href === "/admin/requests" && pending > 0 ? (
                       <span data-testid="requests-badge" aria-label={`${pending} waiting`} className="ml-auto grid min-w-5 place-items-center rounded-full bg-warning px-1.5 text-[11px] font-semibold leading-5 text-white">{pending}</span>
+                    ) : item.href === "/admin/reconciliation" && toVerify > 0 ? (
+                      <span data-testid="verify-badge" aria-label={`${toVerify} to verify`} className="ml-auto grid min-w-5 place-items-center rounded-full bg-warning px-1.5 text-[11px] font-semibold leading-5 text-white">{toVerify}</span>
                     ) : active ? <span className="ml-auto size-1.5 rounded-full bg-[hsl(221_90%_68%)]" /> : null}
                   </Link>
                 </li>
@@ -172,14 +178,13 @@ function UserMenu({ compact }: { compact?: boolean }) {
 function SecurityBanner() {
   const q = useQuery({ queryKey: ["securityStatus"], queryFn: () => rpc("getSecurityStatus"), staleTime: 5 * 60_000, retry: false });
   const s = q.data;
-  if (!s || (s.ok && s.sessionSecretOk)) return null;
-  return (
-    <Alert variant="warning" className="mb-4">
-      {!s.ok
-        ? <span><b>Database setup is not finished.</b> Run the missing SQL files in Supabase: <code>security-phase1.sql</code>, <code>integrity-phase2.sql</code>, <code>cashflow-phase3.sql</code> (missing: {s.missing.join(", ")}). Until then some limits, audit and cash-flow features are off.</span>
-        : <span><b>SESSION_SECRET is short.</b> Use a random value of 32 or more characters in Vercel.</span>}
-    </Alert>
-  );
+  if (!s) return null;
+  const notes: React.ReactNode[] = [];
+  if (!s.ok) notes.push(<span key="db"><b>Database setup is not finished.</b> Run the missing SQL files in Supabase (missing: {s.missing.join(", ")}). Until then some limits, audit and cash-flow features are off.</span>);
+  if (!s.sessionSecretOk) notes.push(<span key="secret"><b>SESSION_SECRET is short.</b> Use a random value of 32 or more characters in Vercel.</span>);
+  if (s.portalUrlOk === false) notes.push(<span key="portal" data-testid="portal-url-banner"><b>Settings → Portal link is {s.portalUrl || "empty"}.</b> Emails and set-password links point there. The site&apos;s main address is {s.siteUrl}: change the Portal link to it unless you mean otherwise.</span>);
+  if (!notes.length) return null;
+  return <Alert variant="warning" className="mb-4"><div className="space-y-1">{notes}</div></Alert>;
 }
 
 export function AdminShell({ children }: { children: React.ReactNode }) {

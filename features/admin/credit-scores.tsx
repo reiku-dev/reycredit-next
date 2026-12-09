@@ -11,6 +11,8 @@ import { plural } from "@/lib/client/format";
 import { useCreditScores, useLoans } from "@/lib/client/queries";
 import { cn } from "@/lib/client/utils";
 import { gradeTone } from "./score-card";
+import { CreditAnalytics } from "./credit-analytics";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const GRADE_BAR: Record<string, string> = { A: "bg-success", B: "bg-success/70", C: "bg-warning", D: "bg-warning/70", E: "bg-destructive" };
 
@@ -24,7 +26,14 @@ export function CreditScores() {
 
   return (
     <>
-      <PageHeader title="Credit scores" description="A 0–100 score for each borrower, from how on time and how fully they pay each billed cycle." />
+      <PageHeader title="Credit scores" description="A 0–100 score for each borrower, from how on time and how fully they pay each billed cycle, and the risk across all your loans. A guide for your decisions, never a decision by itself." />
+      <Tabs defaultValue="borrowers">
+        <TabsList className="mb-4">
+          <TabsTrigger value="borrowers">Borrowers</TabsTrigger>
+          <TabsTrigger value="risk">Portfolio risk</TabsTrigger>
+        </TabsList>
+        <TabsContent value="risk"><CreditAnalytics /></TabsContent>
+        <TabsContent value="borrowers">
       {isLoading ? (
         <div className="space-y-4">
           <StatsSkeleton count={3} />
@@ -116,6 +125,8 @@ export function CreditScores() {
           </SectionCard>
         </>
       )}
+        </TabsContent>
+      </Tabs>
     </>
   );
 }

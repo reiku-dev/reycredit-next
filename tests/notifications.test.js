@@ -20,7 +20,7 @@ const tables = {
 };
 const fakeDb = makeFakeDb(tables);
 let notifyMissing = false;
-const missingStub = () => { const e = { message: 'relation "notification_log" does not exist' }; const st = { select: () => st, eq: () => st, in: () => st, order: () => st, limit: () => st, insert: () => st, update: () => st, upsert: () => st, maybeSingle: () => Promise.resolve({ data: null, error: e }), single: () => Promise.resolve({ data: null, error: e }), then: (r) => r({ data: null, error: e }) }; return st; };
+const missingStub = () => { const e = { message: 'relation "notification_log" does not exist' }; const st = { select: () => st, eq: () => st, in: () => st, order: () => st, limit: () => st, range: () => st, insert: () => st, update: () => st, upsert: () => st, maybeSingle: () => Promise.resolve({ data: null, error: e }), single: () => Promise.resolve({ data: null, error: e }), then: (r) => r({ data: null, error: e }) }; return st; };
 const db = { from(n) { if (notifyMissing && (n === "notification_log" || n === "notification_prefs")) return missingStub(); return fakeDb.from(n); } };
 const sent = [], pushes = [];
 let mailDelay = 0;

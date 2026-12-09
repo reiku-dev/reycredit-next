@@ -18,6 +18,7 @@ import { LOOKS, type SeasonId } from "@/lib/season";
 import { SiteFooter } from "@/components/app/site-footer";
 import { ProfileSection, useProfileRequests } from "@/features/portal/profile";
 import { LoanDocuments, NotificationSettingsCard, ReceiptButton } from "@/features/portal/documents";
+import { ReportPayment } from "@/features/portal/report-payment";
 import { Avatar, CardSkeleton, CopyButton, EmptyState, ErrorState, Field, KeyValue, Money, SectionCard, StatusBadge, ThemeToggle, Tile } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
 import { Alert } from "@/components/ui/alert";
@@ -136,7 +137,7 @@ export function Portal() {
             <LoansSection loans={loans.data} email={session.email} />
           )
         ) : null}
-        {tab === "how-to-pay" ? <HowToPay /> : null}
+        {tab === "how-to-pay" ? <><HowToPay />{loans.data?.length ? <ReportPayment loans={loans.data} /> : null}</> : null}
         {tab === "help" ? <Support /> : null}
         {tab === "profile" ? <><ProfileSection email={session.email} /><NotificationSettingsCard /></> : null}
 

@@ -36,6 +36,7 @@ const BORROWER_FNS = new Set([
   "getPushStatus", "savePushSubscription", "removePushSubscription", "sendTestPush",
   "getProfileRequests", "submitProfileRequest", "cancelProfileRequest",
   "getNotificationPrefs", "saveNotificationPrefs", "getMyDocument",
+  "submitPaymentProof", "getMyPaymentSubmissions", "cancelPaymentSubmission",
 ]);
 
 const MAX_BODY_BYTES = 1_000_000;

@@ -321,4 +321,23 @@ function profileDecisionEmail(cfg: Config, { name, approved, rows, note }: { nam
   return { subject: approved ? "Your profile details were updated" : "About your profile change request", html: shell(cfg, "Profile", body, "Sent because you asked to change your profile.") };
 }
 
-export { profileRequestEmail, profileDecisionEmail, announcementEmail, lateFeeNoticeEmail, resetLinkEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };
+/** To the lender: a borrower reported a payment that needs checking against the account. */
+function paymentReportAdminEmail(cfg: Config, { name, email, loanName, amount, dateStr, method, reference, hasImage }: { name: string; email: string; loanName: string; amount: string; dateStr: string; method: string; reference: string; hasImage: boolean }) {
+  const body = title("Payment reported \u2014 please verify")
+    + text(`${escHtml(name)} (${escHtml(email)}) says they paid. Check that the money is in your account, then open <b>Verify payments</b> in the admin to apply or reject it. Nothing changes on the loan until you do.`)
+    + panel("What they reported", table(row("Loan", escHtml(loanName)) + row("Amount", escHtml(amount)) + row("Date paid", escHtml(dateStr)) + row("Method", escHtml(method)) + row("Reference", escHtml(reference || "\u2014")) + row("Screenshot", hasImage ? "Attached in the admin" : "None")));
+  return { subject: `Payment to verify \u2014 ${name} \u2014 ${amount}`, html: shell(cfg, "Payment report", body, "Sent because a borrower reported a payment in the portal.") };
+}
+
+/** To the borrower: their reported payment could not be verified. */
+function paymentReportRejectedEmail(cfg: Config, { name, loanName, amount, dateStr, reference, reason }: { name: string; loanName: string; amount: string; dateStr: string; reference: string; reason: string }) {
+  const body = title("We couldn\u2019t confirm your payment")
+    + text(`Hi ${escHtml(name)}, we checked the payment you reported for ${escHtml(loanName)} but couldn\u2019t confirm it, so it hasn\u2019t been applied to your loan.`)
+    + panel("What you reported", table(row("Amount", escHtml(amount)) + row("Date paid", escHtml(dateStr)) + row("Reference", escHtml(reference || "\u2014"))))
+    + notice(`<strong>Reason:</strong> ${escHtml(reason).replace(/\n/g, "<br>")}`)
+    + text("If you did pay, reply with your receipt or send a new report with the correct reference number.")
+    + button(cfg, "Open my portal") + support(cfg);
+  return { subject: "About the payment you reported", html: shell(cfg, "Payment report", body, "Sent because you reported a payment in your portal.") };
+}
+
+export { paymentReportAdminEmail, paymentReportRejectedEmail, profileRequestEmail, profileDecisionEmail, announcementEmail, lateFeeNoticeEmail, resetLinkEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };

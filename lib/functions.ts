@@ -9,6 +9,7 @@ import type { Config, LoanRow, BorrowerRow, LoanWithBorrower, BankInfo, EngineLo
 import { db } from "./supabase";
 import { hashPassword, verifyPassword } from "./auth";
 import { getContext } from "./context";
+import { siteUrl } from "./site";
 import { audit, diff } from "./audit";
 import { loanPreview } from "./loan-math";
 import { RULES, checkPassword, hashToken, limitClear, limitHit, limitStatus, newToken, securityReady } from "./security";
@@ -83,6 +84,8 @@ async function getConfig() {
   if (error) throw new Error(error.message);
   const cfg: Config = { ...DEFAULT_CONFIG };
   for (const row of data || []) if (row.value != null) cfg[row.key] = row.value;
+  // an empty Portal link would give emails a dead button: fall back to the site's address
+  if (!String(cfg.PORTAL_URL || "").trim()) cfg.PORTAL_URL = siteUrl();
   return cfg;
 }
 async function saveConfig(patch: any) {
@@ -253,7 +256,7 @@ async function issueLinkToken(user: any, purpose: "reset" | "setup", minutes: nu
     return null;
   }
 }
-const siteBase = (cfg: Config) => String(cfg.PORTAL_URL || process.env.NEXT_PUBLIC_SITE_URL || "https://reycredits.com").trim().replace(/\/+$/, "");
+const siteBase = (cfg: Config) => String(cfg.PORTAL_URL || siteUrl()).trim().replace(/\/+$/, "");
 /** The link goes after "#" so the token is never sent to a server, a log or a referrer. */
 const linkFor = (cfg: Config, token: string) => `${siteBase(cfg)}/reset#t=${token}`;
 
@@ -399,6 +402,31 @@ async function updateUserAdmin(row: any, d: any) {
   return { success: true };
 }
 
+/**
+ * Reads EVERY matching row. Supabase returns at most 1000 rows per request by default, silently; a plain select over
+ * payments would quietly drop the rest once the book grows past that, and balances and reports would be wrong with
+ * no error. This pages through by id, 1000 at a time.
+ */
+async function selectAll(make: () => any, pageSize = 1000): Promise<any[]> {
+  const out: any[] = [];
+  for (let from = 0; from < 2_000_000; from += pageSize) {
+    const { data, error } = await make().order("id").range(from, from + pageSize - 1);
+    if (error) throw new Error(error.message);
+    out.push(...(data || []));
+    if (!data || data.length < pageSize) break;
+  }
+  return out;
+}
+/** Like selectAll, but returns { data, error } so a missing table can be reported nicely. */
+async function selectAllSafe(make: () => any): Promise<{ data: any[]; error: any }> {
+  try { return { data: await selectAll(make), error: null }; } catch (e) { return { data: [], error: e }; }
+}
+/** Payments in date order (oldest first, undated last, ties by id): the order the engine applies them. */
+const byPaidDate = (a: any, b: any) => {
+  const x = a.paid_date ? String(a.paid_date) : "\uffff", y = b.paid_date ? String(b.paid_date) : "\uffff";
+  return x < y ? -1 : x > y ? 1 : (a.id || 0) - (b.id || 0);
+};
+
 /* ---------------- Phase 3: collections dashboard, cash flow & expenses, exports ---------------- */
 
 /** Every loan with its live figures and its active payments, loaded once. Waivers are kept in `all` but are not cash. */
@@ -406,10 +434,10 @@ async function loadPortfolio() {
   const cfg = await getConfig();
   const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
   const banksById = await allBanksById();
-  const { data: loans } = await db().from("loans").select("*, borrowers(*)").order("id");
+  const loans = await selectAll(() => db().from("loans").select("*, borrowers(*)"));
   const paymentsMap = await paymentsForLoans((loans || []).map((l: any) => l.id));
   // who recorded each payment lives next to the payment row (payments.received_by); the engine view has no such field
-  const { data: raw } = await db().from("payments").select("*");
+  const raw = await selectAll(() => db().from("payments").select("*"));
   const meta = new Map<number, any>((raw || []).map((p: any) => [p.id, p]));
   const items = (loans || []).map((l: any) => {
     const all = paymentsMap.get(l.id) || [];
@@ -595,7 +623,8 @@ async function voidCashEntry(id: number, reason: string, confirmPassword?: strin
 async function getCashFlow(f?: { from?: string; to?: string }) {
   try {
     const { items } = await loadPortfolio();
-    const { data: entriesRaw, error } = await db().from("cash_entries").select("*").order("entry_date", { ascending: false });
+    const { data: entriesRaw0, error } = await selectAllSafe(() => db().from("cash_entries").select("*"));
+    const entriesRaw = entriesRaw0.sort((a: any, b: any) => String(b.entry_date).localeCompare(String(a.entry_date)) || b.id - a.id);
     const cashReady = !error;
     if (error && !isMissingCash(error)) return { success: false, msg: error.message };
     const entries = cashReady ? (entriesRaw || []) : [];
@@ -708,12 +737,14 @@ async function exportReport(kind: string, opts?: { from?: string; to?: string; c
     const loanHead = ["Borrower", "Email", "Contact", "Loan", "Type", "Start date", "Principal", "Terms (months)", "Monthly rate %", "Monthly amortization", "Total payable", "Paid so far", "Balance", "Status", "Next due", "Bank"];
 
     if (kind === "audit_log") {
-      const { data, error } = await db().from("audit_log").select("*").order("id", { ascending: false }).limit(5000);
+      const { data: asc, error } = await selectAllSafe(() => db().from("audit_log").select("*"));
+      const data = asc.reverse();
       if (error) return { success: false, msg: "The audit log isn't set up yet. Run integrity-phase2.sql in Supabase." };
       headers = ["Time", "Who", "Role", "IP", "Action", "Record type", "Record id", "Loan id", "Old value", "New value", "Reason"];
       rows = (data || []).filter((r: any) => inRange(r.at)).map((r: any) => [r.at, r.actor, r.actor_role || "", r.ip || "", r.action, r.entity, r.entity_id || "", r.loan_id || "", r.old_value ? JSON.stringify(r.old_value) : "", r.new_value ? JSON.stringify(r.new_value) : "", r.reason || ""]);
     } else if (kind === "cash_entries") {
-      const { data, error } = await db().from("cash_entries").select("*").order("entry_date", { ascending: false });
+      const { data: rawEntries, error } = await selectAllSafe(() => db().from("cash_entries").select("*"));
+      const data = rawEntries.sort((a: any, b: any) => String(b.entry_date).localeCompare(String(a.entry_date)) || b.id - a.id);
       if (error) return { success: false, msg: isMissingCash(error) ? CASH_TABLE_MSG : error.message };
       headers = ["Date", "Kind", "Category", "Description", "Amount", "Reference", "Status", "Void reason", "Entered by"];
       rows = (data || []).filter((e: any) => inRange(e.entry_date)).map((e: any) => [String(e.entry_date).slice(0, 10), (CASH_KINDS[e.kind] || { label: e.kind }).label, e.category, e.description, Number(e.amount), e.reference, e.status, e.void_reason || "", e.created_by]);
@@ -949,6 +980,358 @@ async function getMyDocument(email: string, loanId: number, kind: string, paymen
   } catch (err) { return { success: false, msg: err.message }; }
 }
 
+/* ---------------- Phase 5: payment reports to verify (reconciliation) and credit analytics ---------------- */
+
+const SUBMIT_METHODS = ["GCash", "Bank transfer", "BPI", "MariBank", "Cash", "Check", "Other"];
+const SUBMISSIONS_TABLE_MSG = "Payment reports aren't set up yet. Run reconciliation-phase5.sql in Supabase.";
+const isMissingSubs = (err: any) => !!err && /payment_submissions|does not exist|schema cache/i.test(err.message || "");
+const MAX_IMAGE_CHARS = 800_000;   // about 600 KB of picture; the portal shrinks screenshots well below this
+
+/** Accepts only a real JPEG / PNG / WebP picture sent as a data URL (checked by its first bytes, not just its label). */
+function cleanProofImage(v: any): { ok: true; value: string | null } | { ok: false; msg: string } {
+  if (v === null || v === undefined || v === "") return { ok: true, value: null };
+  const s = String(v);
+  if (s.length > MAX_IMAGE_CHARS) return { ok: false, msg: "The screenshot is too large. Try a smaller picture." };
+  const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(s);
+  if (!m) return { ok: false, msg: "The screenshot must be a JPG, PNG or WebP picture." };
+  const head = Buffer.from(m[2].slice(0, 24), "base64");
+  const isJpeg = head[0] === 0xff && head[1] === 0xd8, isPng = head.slice(0, 4).toString("hex") === "89504e47", isWebp = head.slice(0, 4).toString() === "RIFF" && head.slice(8, 12).toString() === "WEBP";
+  if (!({ jpeg: isJpeg, png: isPng, webp: isWebp } as Record<string, boolean>)[m[1]]) return { ok: false, msg: "That file is not a picture." };
+  return { ok: true, value: s };
+}
+
+function cleanSubmission(d: any, { needLoan }: { needLoan: boolean }) {
+  d = d || {};
+  const amount = round2(Number(d.amount));
+  if (!Number.isFinite(amount) || amount <= 0) return { ok: false as const, msg: "Enter the amount you paid." };
+  if (amount > 10_000_000) return { ok: false as const, msg: "That amount is too large." };
+  const date = String(d.date || "").slice(0, 10);
+  const t = new Date(date + "T00:00:00Z");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== date) return { ok: false as const, msg: "Choose the date you paid." };
+  const dLocal = new Date(date + "T00:00:00");
+  if (dLocal.getTime() > today().getTime()) return { ok: false as const, msg: "The date can't be in the future." };
+  if (today().getTime() - dLocal.getTime() > 180 * 86400000) return { ok: false as const, msg: "That date is more than 6 months ago. Please contact us instead." };
+  const method = String(d.method || "").trim();
+  if (!SUBMIT_METHODS.includes(method)) return { ok: false as const, msg: "Choose how you paid." };
+  const reference = String(d.reference || "").trim();
+  if (reference.length > 60) return { ok: false as const, msg: "The reference number is too long." };
+  if (method !== "Cash" && reference.length < 4) return { ok: false as const, msg: "Enter the reference number from your GCash or bank receipt." };
+  const note = String(d.note || "").trim().slice(0, 300);
+  const loanId = d.loanId === undefined || d.loanId === null || d.loanId === "" ? null : Number(d.loanId);
+  if (needLoan && !loanId) return { ok: false as const, msg: "Choose which loan this payment is for." };
+  const img = cleanProofImage(d.image);
+  if (!img.ok) return { ok: false as const, msg: img.msg };
+  return { ok: true as const, v: { amount, date, method, reference, note, loanId, image: img.value } };
+}
+
+/** A borrower tells us they paid. This never changes the loan: it waits for the lender to check the money arrived. */
+async function submitPaymentProof(email: string, d: any) {
+  try {
+    const e = norm(email);
+    if (!e) return { success: false, msg: "Not signed in." };
+    const c = cleanSubmission(d, { needLoan: true });
+    if (!c.ok) return { success: false, msg: c.msg };
+    const loanRow = await loanWithBorrower(Number(c.v.loanId));
+    if (!loanRow || norm(loanRow.borrowers.email) !== e) return { success: false, msg: "Loan not found." };
+    const key = `paysubmit:acct:${e}`;
+    const st = await limitStatus(key);
+    if (st.locked) return { success: false, msg: `Too many reports. Try again in ${st.minutes} minute${st.minutes === 1 ? "" : "s"}.` };
+    const { data: mine, error: mErr } = await db().from("payment_submissions").select("id,status,reference,loan_id").eq("borrower_email", e);
+    if (mErr) return { success: false, msg: isMissingSubs(mErr) ? "Reporting a payment isn't available yet. Please message us your receipt instead." : mErr.message };
+    if ((mine || []).filter((r: any) => r.status === "pending").length >= 5) return { success: false, msg: "You have 5 reports waiting already. We'll check them soon." };
+    if (c.v.reference && (mine || []).some((r: any) => r.status !== "rejected" && r.status !== "cancelled" && String(r.reference).toLowerCase() === c.v.reference.toLowerCase()))
+      return { success: false, msg: "You already reported a payment with this reference number." };
+    const { data: pays } = await db().from("payments").select("receipt_no,status").eq("loan_id", loanRow.id);
+    if (c.v.reference && (pays || []).some((p: any) => p.status !== "reversed" && String(p.receipt_no || "").toLowerCase() === c.v.reference.toLowerCase()))
+      return { success: false, msg: "This reference is already recorded on your loan. Check your Payments list." };
+    await limitHit(key, { max: 10, windowMin: 24 * 60, lockMin: 12 * 60 });
+    const { data: ins, error } = await db().from("payment_submissions").insert({
+      source: "borrower", borrower_email: e, loan_id: loanRow.id, amount: c.v.amount, paid_date: c.v.date, method: c.v.method,
+      reference: c.v.reference, note: c.v.note, proof_image: c.v.image, status: "pending", created_by: e,
+    }).select("id").single();
+    if (error) return { success: false, msg: isMissingSubs(error) ? "Reporting a payment isn't available yet. Please message us your receipt instead." : error.message };
+    await audit({ action: "submission.create", entity: "payment_submission", entityId: ins && ins.id, loanId: loanRow.id,
+      neu: { amount: c.v.amount, paid_date: c.v.date, method: c.v.method, reference: c.v.reference, has_image: !!c.v.image } });
+    // tell the lender (never blocks the report)
+    try {
+      const cfg = await getConfig();
+      if (cfg.SUPPORT_EMAIL && /@/.test(cfg.SUPPORT_EMAIL)) {
+        const { sendMail } = (require("./mailer") as typeof import("./mailer"));
+        const tpl = (require("./email-templates") as typeof import("./email-templates"));
+        const mail = tpl.paymentReportAdminEmail(cfg, { name: loanRow.borrowers.name, email: e, loanName: loanRow.loan_name, amount: peso(c.v.amount), dateStr: c.v.date, method: c.v.method, reference: c.v.reference, hasImage: !!c.v.image });
+        const res = await sendMail({ to: cfg.SUPPORT_EMAIL, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
+        await logEmail({ loanId: loanRow.id, borrowerName: loanRow.borrowers.name, to: cfg.SUPPORT_EMAIL, type: "payment_report", subject: mail.subject, result: res, html: mail.html });
+      }
+    } catch (err) { /* ignore */ }
+    return { success: true, id: ins && ins.id, msg: "Thank you. We'll check it against our account and update your loan once confirmed." };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+async function getMyPaymentSubmissions(email: string) {
+  try {
+    const e = norm(email);
+    const { data, error } = await db().from("payment_submissions").select("*").eq("borrower_email", e).order("id", { ascending: false });
+    if (error) return { success: true, ready: false, items: [] as any[] };
+    const { data: loans } = await db().from("loans").select("id,loan_name").in("id", Array.from(new Set((data || []).map((r: any) => r.loan_id).filter(Boolean))));
+    const names = new Map((loans || []).map((l: any) => [l.id, l.loan_name]));
+    return {
+      success: true, ready: true,
+      items: (data || []).slice(0, 50).map((r: any) => ({ id: r.id, createdAt: r.created_at, loanName: names.get(r.loan_id) || "", amount: Number(r.amount), date: String(r.paid_date).slice(0, 10),
+        method: r.method, reference: r.reference, status: r.status as "pending" | "applied" | "rejected" | "cancelled", note: r.status === "rejected" ? (r.decision_note || "") : "", hasImage: !!r.proof_image })),
+    };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+async function cancelPaymentSubmission(email: string, id: number) {
+  try {
+    const e = norm(email);
+    const { data: won, error } = await db().from("payment_submissions")
+      .update({ status: "cancelled", decided_by: e, decided_at: new Date().toISOString(), decision_note: "Cancelled by the borrower" })
+      .eq("id", Number(id)).eq("borrower_email", e).eq("status", "pending").select("id");
+    if (error) return { success: false, msg: error.message };
+    if (!won || !won.length) return { success: false, msg: "That report can't be cancelled any more." };
+    await audit({ action: "submission.cancel", entity: "payment_submission", entityId: Number(id) });
+    return { success: true };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+/** Things for the admin to look at before applying, in plain words. Nothing here decides for them. */
+function submissionChecks(r: any, loan: any, fig: any, others: any[], pays: any[]) {
+  const checks: { level: "ok" | "warn" | "bad"; text: string }[] = [];
+  const ref = String(r.reference || "").toLowerCase();
+  if (!loan) checks.push({ level: "warn", text: "Not matched to a loan yet. Choose the loan before applying." });
+  if (ref && pays.some((p: any) => p.status !== "reversed" && String(p.receipt_no || "").toLowerCase() === ref)) checks.push({ level: "bad", text: "This reference is already recorded as a payment on this loan. Applying it would count the money twice." });
+  if (ref && others.some((o: any) => o.id !== r.id && o.status !== "rejected" && o.status !== "cancelled" && String(o.reference || "").toLowerCase() === ref)) checks.push({ level: "warn", text: "Another report uses the same reference number." });
+  if (!r.reference) checks.push({ level: r.method === "Cash" ? "ok" : "warn", text: r.method === "Cash" ? "Cash: no reference number." : "No reference number to look up." });
+  if (!r.proof_image && r.source === "borrower") checks.push({ level: "warn", text: "No screenshot attached." });
+  if (r.proof_image) checks.push({ level: "ok", text: "Screenshot attached. A screenshot can be edited: confirm the money is in your GCash or bank account." });
+  if (loan && fig) {
+    if (fig.status === "FULLY_PAID" || fig.balance <= 0) checks.push({ level: "bad", text: "This loan is already fully paid." });
+    else if (fig.next) {
+      const due = round2(fig.next.totalDue ?? fig.next.bill);
+      const amt = Number(r.amount);
+      if (Math.abs(amt - due) < 0.01) checks.push({ level: "ok", text: `Matches the bill due (${peso(due)}, ${fig.next.month}).` });
+      else if (amt > fig.balance + 0.01) checks.push({ level: "warn", text: `More than the whole remaining balance (${peso(fig.balance)}).` });
+      else checks.push({ level: "warn", text: `Differs from the bill due: ${peso(due)} for ${fig.next.month}. It will be applied as ${amt < due ? "a partial" : "an extra"} payment.` });
+    }
+    const start = day0(loan.start_date);
+    if (new Date(String(r.paid_date).slice(0, 10) + "T00:00:00").getTime() < start.getTime()) checks.push({ level: "bad", text: "Paid before the loan started." });
+  }
+  return checks;
+}
+
+/** The admin's list: what was reported, the loan's current bill, and the checks above. Pictures are loaded one at a time. */
+async function listPaymentSubmissions(f?: { status?: string }) {
+  try {
+    const status = ["pending", "applied", "rejected", "cancelled", "all"].includes(String(f?.status)) ? String(f!.status) : "pending";
+    const { data, error } = await db().from("payment_submissions").select("*").order("id", { ascending: false }).limit(500);
+    if (error) return { success: true, ready: false, items: [] as never[], counts: { pending: 0, applied: 0, rejected: 0, cancelled: 0 } };
+    const all = data || [];
+    const counts = { pending: 0, applied: 0, rejected: 0, cancelled: 0 } as Record<string, number>;
+    for (const r of all) counts[r.status] = (counts[r.status] || 0) + 1;
+    const rows = all.filter((r: any) => status === "all" || r.status === status).slice(0, 200);
+    const cfg = await getConfig();
+    const banksById = await allBanksById();
+    const loanIds = Array.from(new Set(rows.map((r: any) => r.loan_id).filter(Boolean))) as number[];
+    const figs = new Map<number, { loan: any; fig: any; pays: any[] }>();
+    for (const id of loanIds) {
+      const loan = await loanWithBorrower(id);
+      if (!loan) continue;
+      const payments = await paymentsForLoan(id);
+      const { data: pays } = await db().from("payments").select("receipt_no,status").eq("loan_id", id);
+      figs.set(id, { loan, fig: liveLoanFigures(toEngineLoan(loan, banksById), payments, Number(loanCfg(cfg, loan).PENALTY_RATE) || 0), pays: pays || [] });
+    }
+    const items = rows.map((r: any) => {
+      const x = r.loan_id ? figs.get(r.loan_id) : undefined;
+      return {
+        id: r.id, createdAt: r.created_at, source: r.source as "borrower" | "admin", email: r.borrower_email, loanId: r.loan_id,
+        borrowerName: x ? x.loan.borrowers.name : "", loanName: x ? x.loan.loan_name : "",
+        amount: Number(r.amount), date: String(r.paid_date).slice(0, 10), method: r.method, reference: r.reference, note: r.note, hasImage: !!r.proof_image,
+        status: r.status as string, paymentId: r.payment_id, decidedBy: r.decided_by || "", decidedAt: r.decided_at || "", decisionNote: r.decision_note || "",
+        suggestedMonth: x && x.fig.next ? x.fig.next.month : "", billDue: x && x.fig.next ? round2(x.fig.next.totalDue ?? x.fig.next.bill) : 0, balance: x ? round2(x.fig.balance) : 0,
+        checks: r.status === "pending" ? submissionChecks(r, x ? x.loan : null, x ? x.fig : null, all, x ? x.pays : []) : ([] as ReturnType<typeof submissionChecks>),
+      };
+    });
+    return { success: true, ready: true, items, counts };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+async function countPaymentSubmissions() {
+  try {
+    const { data, error } = await db().from("payment_submissions").select("id").eq("status", "pending");
+    return { success: true, count: error ? 0 : (data || []).length };
+  } catch (err) { return { success: true, count: 0 }; }
+}
+
+async function getSubmissionImage(id: number) {
+  try {
+    const { data, error } = await db().from("payment_submissions").select("id,proof_image").eq("id", Number(id)).maybeSingle();
+    if (error || !data) return { success: false, msg: "Not found." };
+    return { success: true, image: data.proof_image || "" };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+/** The admin notes money that arrived but isn't matched to a loan yet (e.g. from the GCash or bank statement). */
+async function addUnappliedPayment(d: any) {
+  try {
+    const c = cleanSubmission({ ...d, image: null }, { needLoan: false });
+    if (!c.ok) return { success: false, msg: c.msg };
+    let email = "";
+    if (c.v.loanId) { const l = await loanWithBorrower(c.v.loanId); if (!l) return { success: false, msg: "Loan not found." }; email = norm(l.borrowers.email); }
+    const { data, error } = await db().from("payment_submissions").insert({
+      source: "admin", borrower_email: email, loan_id: c.v.loanId, amount: c.v.amount, paid_date: c.v.date, method: c.v.method,
+      reference: c.v.reference, note: c.v.note, status: "pending", created_by: getContext().actor || "system",
+    }).select("id").single();
+    if (error) return { success: false, msg: isMissingSubs(error) ? SUBMISSIONS_TABLE_MSG : error.message };
+    await audit({ action: "submission.create", entity: "payment_submission", entityId: data && data.id, loanId: c.v.loanId, neu: { source: "admin", amount: c.v.amount, paid_date: c.v.date, method: c.v.method, reference: c.v.reference } });
+    return { success: true, id: data && data.id };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+/**
+ * The only way a report becomes money on a loan: the admin confirms they saw the money arrive (verified = true), chooses the loan
+ * and month, and the payment is recorded the normal way (same checks, duplicate guard, receipt and audit as Record payment).
+ * Two admins pressing at once can't both apply it: the report is claimed first.
+ */
+async function applyPaymentSubmission(id: number, d: any) {
+  try {
+    d = d || {};
+    if (d.verified !== true) return { success: false, msg: "Tick the box to confirm you saw this money in your GCash or bank account." };
+    const { data: r, error } = await db().from("payment_submissions").select("*").eq("id", Number(id)).maybeSingle();
+    if (error) return { success: false, msg: isMissingSubs(error) ? SUBMISSIONS_TABLE_MSG : error.message };
+    if (!r) return { success: false, msg: "Report not found." };
+    if (r.status !== "pending") return { success: false, msg: `This report was already ${r.status}.` };
+    const loanId = Number(d.loanId || r.loan_id);
+    const loan = loanId ? await loanWithBorrower(loanId) : null;
+    if (!loan) return { success: false, msg: "Choose the loan this payment belongs to." };
+    if (r.source === "borrower" && norm(loan.borrowers.email) !== norm(r.borrower_email)) return { success: false, msg: "That loan belongs to a different borrower than the one who reported this payment." };
+    const amount = d.amount !== undefined ? Number(d.amount) : Number(r.amount);
+    const iso = String(d.date || r.paid_date).slice(0, 10);
+    const [y, m, dd] = iso.split("-");
+    const reference = d.reference !== undefined ? String(d.reference) : r.reference;
+    const method = String(d.method || r.method || "Other");
+    const month = String(d.month || "").trim();
+    if (!month) return { success: false, msg: "Choose the month this payment is for." };
+    const actor = getContext().actor || "system";
+    const { data: claimed } = await db().from("payment_submissions").update({ status: "applied", decided_by: actor, decided_at: new Date().toISOString(), loan_id: loan.id })
+      .eq("id", r.id).eq("status", "pending").select("id");
+    if (!claimed || !claimed.length) return { success: false, msg: "Someone else already decided this report." };
+    const res: any = await recordPayment(loan.id, month, amount, `${m}/${dd}/${y}`, reference, method);
+    if (!res.success) {
+      await db().from("payment_submissions").update({ status: "pending", decided_by: null, decided_at: null }).eq("id", r.id);
+      return { success: false, msg: res.msg };
+    }
+    const pay = (await db().from("payments").select("id,receipt_no").eq("loan_id", loan.id)).data || [];
+    const p = pay.find((x: any) => x.receipt_no === res.receiptNo);
+    await db().from("payment_submissions").update({ payment_id: p ? p.id : null, decision_note: String(d.note || "").slice(0, 300) || null }).eq("id", r.id);
+    await audit({ action: "submission.apply", entity: "payment_submission", entityId: r.id, loanId: loan.id,
+      old: { status: "pending", amount: Number(r.amount), paid_date: String(r.paid_date).slice(0, 10), reference: r.reference },
+      neu: { status: "applied", amount, paid_date: iso, reference: res.receiptNo, month, payment_id: p ? p.id : null, verified_by: actor } });
+    return { success: true, receiptNo: res.receiptNo, receiptSent: res.receiptSent, msg: `Applied to ${loan.borrowers.name} — ${loan.loan_name}. Receipt ${res.receiptNo}.` };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+async function rejectPaymentSubmission(id: number, reason: string) {
+  try {
+    const why = String(reason || "").trim();
+    if (why.length < 5) return { success: false, msg: "Write a short reason. The borrower will see it." };
+    const actor = getContext().actor || "system";
+    const { data: r } = await db().from("payment_submissions").select("*").eq("id", Number(id)).maybeSingle();
+    if (!r) return { success: false, msg: "Report not found." };
+    const { data: won, error } = await db().from("payment_submissions").update({ status: "rejected", decided_by: actor, decided_at: new Date().toISOString(), decision_note: why.slice(0, 500) })
+      .eq("id", r.id).eq("status", "pending").select("id");
+    if (error) return { success: false, msg: error.message };
+    if (!won || !won.length) return { success: false, msg: `This report was already ${r.status}.` };
+    await audit({ action: "submission.reject", entity: "payment_submission", entityId: r.id, loanId: r.loan_id, old: { status: "pending" }, neu: { status: "rejected" }, reason: why });
+    let emailed = false;
+    if (r.source === "borrower" && r.loan_id) {
+      try {
+        const loan = await loanWithBorrower(r.loan_id);
+        if (loan) {
+          const cfg = await getConfig();
+          const { sendMail } = (require("./mailer") as typeof import("./mailer"));
+          const tpl = (require("./email-templates") as typeof import("./email-templates"));
+          const mail = tpl.paymentReportRejectedEmail(cfg, { name: loan.borrowers.name, loanName: loan.loan_name, amount: peso(r.amount), dateStr: String(r.paid_date).slice(0, 10), reference: r.reference, reason: why });
+          const res = await sendMail({ to: loan.borrowers.email, cc: loan.borrowers.cc_email || undefined, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
+          await logEmail({ loanId: loan.id, borrowerName: loan.borrowers.name, to: loan.borrowers.email, cc: loan.borrowers.cc_email, type: "payment_report", subject: mail.subject, result: res, html: mail.html });
+          emailed = res.success;
+          await notifyBorrower(loan.borrowers.email, { kind: "payment", tag: `report-${r.id}`, title: "We couldn't confirm a payment", body: `${peso(r.amount)} on ${String(r.paid_date).slice(0, 10)}: ${why.slice(0, 120)}` });
+        }
+      } catch (err) { /* ignore */ }
+    }
+    return { success: true, emailed };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+/**
+ * Portfolio credit risk, explained. Guidance only: nothing here approves, rejects or changes a loan.
+ *  - PAR (portfolio at risk): share of the money still owed that sits in loans overdue by more than N days.
+ *  - Exposure by grade: how much is owed by borrowers of each score grade.
+ *  - Watch list: borrowers with a concrete warning sign, each with the reason in words.
+ */
+async function getCreditAnalytics() {
+  try {
+    const { cfg, items } = await loadPortfolio();
+    const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
+    const now = today();
+    let outstanding = 0;
+    const par = { d1: 0, d30: 0, d60: 0, d90: 0 };
+    const byEmail = new Map<string, { name: string; email: string; loans: any[]; payments: Map<number, any[]>; balance: number; overdue: number; maxDays: number; active: number; rows: number[] }>();
+    for (const { l, fig, all, closed } of items) {
+      const e = norm(l.borrowers.email);
+      const b = byEmail.get(e) || { name: l.borrowers.name, email: l.borrowers.email, loans: [] as any[], payments: new Map<number, any[]>(), balance: 0, overdue: 0, maxDays: 0, active: 0, rows: [] as number[] };
+      b.loans.push(l); b.payments.set(l.id, all); b.rows.push(l.id);
+      if (!closed) {
+        b.active++;
+        const bal = Math.max(0, fig.balance);
+        b.balance += bal; outstanding += bal;
+        const oldest = fig.built.schedule.find((r: any) => r.isPast && r.outstanding > 0);
+        if (fig.arrears > 0 && oldest) {
+          const days = Math.max(1, Math.ceil((now.getTime() - day0(oldest.dueDateObj).getTime()) / 86400000));
+          b.overdue += fig.arrears; b.maxDays = Math.max(b.maxDays, days);
+          if (days >= 1) par.d1 += bal; if (days > 30) par.d30 += bal; if (days > 60) par.d60 += bal; if (days > 90) par.d90 += bal;
+        }
+      }
+      byEmail.set(e, b);
+    }
+    const banksById = await allBanksById();
+    const grades: Record<string, { borrowers: number; balance: number }> = { A: { borrowers: 0, balance: 0 }, B: { borrowers: 0, balance: 0 }, C: { borrowers: 0, balance: 0 }, D: { borrowers: 0, balance: 0 }, E: { borrowers: 0, balance: 0 }, new: { borrowers: 0, balance: 0 } };
+    type RiskRow = { name: string; email: string; firstLoan: number; grade: string; score: number | null; balance: number; overdue: number; daysOverdue: number; activeLoans: number; flags: { level: "warn" | "bad"; text: string }[] };
+    const watch: RiskRow[] = [];
+    const exposures: RiskRow[] = [];
+    for (const b of byEmail.values()) {
+      const sc: any = scoreBorrower(b.loans.map((l) => toEngineLoan(l, banksById)), b.payments, penaltyRate);
+      const g = sc.scored && !sc.thin ? sc.grade : "new";
+      grades[g].borrowers++; grades[g].balance += b.balance;
+      const flags: { level: "warn" | "bad"; text: string }[] = [];
+      if (b.maxDays > 90) flags.push({ level: "bad", text: `Overdue for ${b.maxDays} days (${peso(b.overdue)}).` });
+      else if (b.maxDays > 30) flags.push({ level: "bad", text: `Overdue for ${b.maxDays} days (${peso(b.overdue)}).` });
+      else if (b.maxDays > 0) flags.push({ level: "warn", text: `Overdue ${b.maxDays} day${b.maxDays === 1 ? "" : "s"} (${peso(b.overdue)}).` });
+      if (sc.trend && sc.trend.direction === "slipping") flags.push({ level: "warn", text: `Paying later than before: ${sc.trend.recentOnTime} of the last ${sc.trend.recentCount} bills on time, against ${sc.trend.earlierOnTime} of ${sc.trend.earlierCount} earlier.` });
+      const recent = (sc.recentCycles || []).slice(0, 3);
+      if (recent.length >= 2 && recent.filter((c: any) => c.partial).length >= 2) flags.push({ level: "warn", text: `Paid only part of ${recent.filter((c: any) => c.partial).length} of the last ${recent.length} bills.` });
+      if (b.active >= 3) flags.push({ level: "warn", text: `${b.active} loans running at the same time.` });
+      if (outstanding > 0 && b.balance / outstanding >= 0.25 && byEmail.size > 3) flags.push({ level: "warn", text: `Owes ${Math.round((b.balance / outstanding) * 100)}% of all money lent out right now.` });
+      if (sc.scored && sc.grade === "E" && !sc.thin) flags.push({ level: "bad", text: `Score ${sc.score} (grade E): poor repayment across ${sc.cycles} bills.` });
+      const row: RiskRow = { name: b.name, email: b.email, firstLoan: b.rows[0], grade: g === "new" ? "—" : g, score: sc.scored ? sc.score : null, balance: round2(b.balance), overdue: round2(b.overdue), daysOverdue: b.maxDays, activeLoans: b.active, flags };
+      if (b.balance > 0) exposures.push(row);
+      if (flags.length && b.balance > 0) watch.push(row);
+    }
+    const pct = (x: number) => (outstanding > 0 ? Math.round((x / outstanding) * 1000) / 10 : 0);
+    exposures.sort((a, b) => b.balance - a.balance);
+    watch.sort((a, b) => (b.flags.filter((f: any) => f.level === "bad").length - a.flags.filter((f: any) => f.level === "bad").length) || b.daysOverdue - a.daysOverdue || b.balance - a.balance);
+    const top5 = exposures.slice(0, 5).reduce((a, x) => a + x.balance, 0);
+    return {
+      success: true, asOf: fmtDate(now, "MM/dd/yyyy"), outstanding: round2(outstanding), borrowers: exposures.length,
+      par: { d1: { amount: round2(par.d1), pct: pct(par.d1) }, d30: { amount: round2(par.d30), pct: pct(par.d30) }, d60: { amount: round2(par.d60), pct: pct(par.d60) }, d90: { amount: round2(par.d90), pct: pct(par.d90) } },
+      grades: Object.entries(grades).map(([grade, v]) => ({ grade, borrowers: v.borrowers, balance: round2(v.balance), pct: pct(v.balance) })),
+      concentration: { top5: round2(top5), top5Pct: pct(top5) },
+      topExposures: exposures.slice(0, 10),
+      watch: watch.slice(0, 50),
+    };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
 /** The audit trail, newest first. Admin only. Filters: action, entity, loanId, free-text q. */
 async function getAuditLog(f?: { action?: string; entity?: string; loanId?: number; q?: string; offset?: number; limit?: number }) {
   try {
@@ -970,6 +1353,10 @@ async function getAuditLog(f?: { action?: string; entity?: string; loanId?: numb
 
 /** What the owner still has to do for the security features to be fully on. Admin only. */
 async function getSecurityStatus() {
+  const cfgNow = await getConfig().catch(() => ({} as Config));
+  const portal = String(cfgNow.PORTAL_URL || "").trim().replace(/\/+$/, "");
+  let portalOk = false;
+  try { portalOk = new URL(portal).origin === new URL(siteUrl()).origin; } catch (e) { portalOk = false; }
   const probe = async (table: string, cols: string) => { try { const { error } = await db().from(table).select(cols).limit(1); return !error; } catch (e) { return false; } };
   const rateLimits = await probe("rate_limits", "key");
   const resets = await probe("password_resets", "id");
@@ -980,6 +1367,7 @@ async function getSecurityStatus() {
   const receivedBy = await probe("payments", "received_by");
   const notifyPrefs = await probe("notification_prefs", "email");
   const notifyLog = await probe("notification_log", "id");
+  const submissions = await probe("payment_submissions", "id");
   const missing: string[] = [];
   if (!rateLimits) missing.push("rate_limits");
   if (!resets) missing.push("password_resets");
@@ -989,11 +1377,13 @@ async function getSecurityStatus() {
   if (!cashTable) missing.push("cash_entries (run cashflow-phase3.sql)");
   if (!receivedBy) missing.push("payments.received_by (run cashflow-phase3.sql)");
   if (!notifyPrefs || !notifyLog) missing.push("notification_prefs / notification_log (run notifications-phase4.sql)");
+  if (!submissions) missing.push("payment_submissions (run reconciliation-phase5.sql)");
   return {
     success: true, ok: missing.length === 0, missing,
     enforced: process.env.REQUIRE_SECURITY_MIGRATION === "1",
     sessionSecretOk: String(process.env.SESSION_SECRET || "").length >= 32,
     cronSecretOk: !!process.env.CRON_SECRET,
+    siteUrl: siteUrl(), portalUrl: portal, portalUrlOk: portalOk,
   };
 }
 
@@ -1055,8 +1445,14 @@ async function paymentsForLoan(loanId: number): Promise<EnginePayment[]> {
 async function paymentsForLoans(loanIds: number[]) {
   const map = new Map<number, EnginePayment[]>();
   if (!loanIds.length) return map;
-  const { data } = await db().from("payments").select("*").in("loan_id", loanIds).order("paid_date");
-  for (const p of (data || []).filter(isActivePayment)) {
+  // in groups of 150 loans (keeps the request URL short), every page of each group
+  const data: any[] = [];
+  for (let i = 0; i < loanIds.length; i += 150) {
+    const ids = loanIds.slice(i, i + 150);
+    data.push(...(await selectAll(() => db().from("payments").select("*").in("loan_id", ids))));
+  }
+  data.sort(byPaidDate);
+  for (const p of data.filter(isActivePayment)) {
     const arr = map.get(p.loan_id) || [];
     arr.push({ id: p.id, month: p.for_month, amount: Number(p.amount), date: p.paid_date ? new Date(p.paid_date) : null, receiptNo: p.receipt_no, method: p.method });
     map.set(p.loan_id, arr);
@@ -1117,8 +1513,7 @@ async function loanPayload(loanRow: LoanWithBorrower, banksById: Map<number, Ban
 async function getAdminBorrowerList() {
   const cfg = await getConfig();
   const banksById = await allBanksById();
-  const { data: loans, error } = await db().from("loans").select("*, borrowers(*)").order("id");
-  if (error) throw new Error(error.message);
+  const loans = await selectAll(() => db().from("loans").select("*, borrowers(*)"));
   const ids = (loans || []).map((l: any) => l.id);
   const paymentsMap = await paymentsForLoans(ids);
   const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
@@ -1909,7 +2304,7 @@ async function getAdvancedReport() {
     const cfg = await getConfig();
     const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
     const banksById = await allBanksById();
-    const { data: loans } = await db().from("loans").select("*, borrowers(*)");
+    const loans = await selectAll(() => db().from("loans").select("*, borrowers(*)"));
     const ids = (loans || []).map((l: any) => l.id);
     const paymentsMap = await paymentsForLoans(ids);
     const now = today(), thisMonth = now.getMonth(), thisYear = now.getFullYear();
@@ -2067,7 +2462,7 @@ async function getAdvancedReport() {
 
 async function getCollectionHistory() {
   try {
-    const { data: payments } = await db().from("payments").select("*, loans(loan_name, borrowers(name))").order("paid_date");
+    const payments = (await selectAll(() => db().from("payments").select("*, loans(loan_name, borrowers(name))"))).sort(byPaidDate);
     const received: Record<string, any> = {}, billing: Record<string, any> = {}, methods: Record<string, any> = {}, years: Record<string, any> = {};
     let lifetime = 0, count = 0, first = null, last = null, unlabelled = 0, undated = 0;
 
@@ -2127,12 +2522,14 @@ async function getCreditScores() {
     const cfg = await getConfig();
     const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
     const banksById = await allBanksById();
-    const { data: borrowers } = await db().from("borrowers").select("*, loans(*)");
+    const borrowers = await selectAll(() => db().from("borrowers").select("*, loans(*)"));
+    // one query for every payment of every loan (was one query per loan)
+    const allPayments = await paymentsForLoans((borrowers || []).flatMap((b: any) => (b.loans || []).map((l: any) => l.id)));
     const list = [];
     for (const b of borrowers || []) {
       const loans = (b.loans || []).map((l: any) => toEngineLoan(l, banksById));
       const paymentsByLoanId = new Map();
-      for (const l of b.loans || []) paymentsByLoanId.set(l.id, await paymentsForLoan(l.id));
+      for (const l of b.loans || []) paymentsByLoanId.set(l.id, allPayments.get(l.id) || []);
       const res = scoreBorrower(loans, paymentsByLoanId, penaltyRate);
       list.push({
         name: b.name, email: b.email, contact: b.contact || "", loans: (b.loans || []).length,
@@ -2616,7 +3013,7 @@ async function allLoansLive() {
   const cfg = await getConfig();
   const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
   const banksById = await allBanksById();
-  const { data: loans } = await db().from("loans").select("*, borrowers(*)").order("id");
+  const loans = await selectAll(() => db().from("loans").select("*, borrowers(*)"));
   const paymentsMap = await paymentsForLoans((loans || []).map((l: any) => l.id));
   return (loans || []).map((l: any) => ({
     row: l, fig: liveLoanFigures(toEngineLoan(l, banksById), paymentsMap.get(l.id) || [], penaltyRate),
@@ -2717,6 +3114,8 @@ export {
   reversePayment, getAuditLog,
   getCollectionsDashboard, getCashFlow, addCashEntry, updateCashEntry, voidCashEntry, exportReport, getExportList,
   getNotificationPrefs, saveNotificationPrefs, getDeliveryLog, getMyDocument,
+  submitPaymentProof, getMyPaymentSubmissions, cancelPaymentSubmission, listPaymentSubmissions, countPaymentSubmissions, getSubmissionImage,
+  addUnappliedPayment, applyPaymentSubmission, rejectPaymentSubmission, getCreditAnalytics,
   getLateFeeNoticeInfo, previewLateFeeNotice, sendLateFeeNotice,
   getAnnouncementAudience, previewAnnouncement, sendAnnouncement,
 };
