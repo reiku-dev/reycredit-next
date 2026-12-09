@@ -390,6 +390,376 @@ async function updateUserAdmin(row: any, d: any) {
   return { success: true };
 }
 
+/* ---------------- Phase 3: collections dashboard, cash flow & expenses, exports ---------------- */
+
+/** Every loan with its live figures and its active payments, loaded once. Waivers are kept in `all` but are not cash. */
+async function loadPortfolio() {
+  const cfg = await getConfig();
+  const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
+  const banksById = await allBanksById();
+  const { data: loans } = await db().from("loans").select("*, borrowers(*)").order("id");
+  const paymentsMap = await paymentsForLoans((loans || []).map((l: any) => l.id));
+  // who recorded each payment lives next to the payment row (payments.received_by); the engine view has no such field
+  const { data: raw } = await db().from("payments").select("*");
+  const meta = new Map<number, any>((raw || []).map((p: any) => [p.id, p]));
+  const items = (loans || []).map((l: any) => {
+    const all = paymentsMap.get(l.id) || [];
+    const fig = liveLoanFigures(toEngineLoan(l, banksById), all, penaltyRate);
+    const bank = l.bank_id ? banksById.get(l.bank_id) : null;
+    return { l, fig, all, cash: all.filter((p: any) => !isWaiver(p)), bank: bank ? bank.name : "", closed: fig.status === "FULLY_PAID" };
+  });
+  return { cfg, items, meta };
+}
+const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const monthLabel = (k: string) => { const [y, m] = k.split("-").map(Number); return `${SHORT_MONTHS[m - 1]} ${String(y).slice(2)}`; };
+function lastMonths(n: number, from = today()) {
+  const out: string[] = [];
+  for (let t = n - 1; t >= 0; t--) out.push(monthKey(new Date(from.getFullYear(), from.getMonth() - t, 1)));
+  return out;
+}
+
+/**
+ * The collections dashboard: what is due, what was collected, how old the overdue money is, and who collected it.
+ * Aging puts each loan's whole overdue amount (its arrears) in the bucket of its OLDEST unpaid due date, so the buckets add up to the
+ * same overdue total as Reports -> Receivables.
+ */
+async function getCollectionsDashboard() {
+  try {
+    const { items, meta } = await loadPortfolio();
+    const now = today(), weekEnd = new Date(now.getTime() + 7 * 86400000);
+    const thisMonth = monthKey(now), months = lastMonths(6);
+    const expectedBy: Record<string, number> = {}, collectedBy: Record<string, number> = {};
+    for (const k of months) { expectedBy[k] = 0; collectedBy[k] = 0; }
+    const buckets = { d30: { amount: 0, loans: 0 }, d60: { amount: 0, loans: 0 }, d90: { amount: 0, loans: 0 }, d90p: { amount: 0, loans: 0 } };
+    const overdue: any[] = [], due: any[] = [];
+    const collectors: Record<string, { name: string; count: number; amount: number; byMonth: Record<string, number> }> = {};
+    let overdueTotal = 0, partial = 0, missed = 0, dueTodayAmount = 0, dueToday = 0, dueWeekAmount = 0, dueWeek = 0;
+
+    for (const { l, fig, cash, bank, closed } of items) {
+      for (const r of fig.built.schedule) {
+        if (r.isExtension) continue;
+        const k = monthKey(r.dueDateObj);
+        if (k in expectedBy) expectedBy[k] += (Number(r.amort) || 0) + (Number(r.fee) || 0);
+      }
+      for (const p of cash) {
+        if (!p.date) continue;
+        const k = monthKey(day0(p.date));
+        if (k in collectedBy) collectedBy[k] += p.amount;
+        const who = String((meta.get((p as any).id) || {}).received_by || "").trim() || "Not recorded";
+        const c = collectors[who] = collectors[who] || { name: who, count: 0, amount: 0, byMonth: {} };
+        c.count++; c.amount += p.amount; c.byMonth[k] = (c.byMonth[k] || 0) + p.amount;
+      }
+      if (closed) continue;
+      const oldest = fig.built.schedule.find((r) => r.isPast && r.outstanding > 0);
+      if (fig.arrears > 0 && oldest) {
+        const days = Math.max(1, Math.ceil((now.getTime() - day0(oldest.dueDateObj).getTime()) / 86400000));
+        const key = days <= 30 ? "d30" : days <= 60 ? "d60" : days <= 90 ? "d90" : "d90p";
+        buckets[key].amount += fig.arrears; buckets[key].loans++;
+        overdueTotal += fig.arrears;
+        // partial = the borrower paid something since the oldest unpaid due date (or part of an overdue instalment) and is still behind; missed = nothing paid since
+        const sinceMs = day0(oldest.dueDateObj).getTime();
+        const paidSince = cash.some((p: any) => p.date && day0(p.date).getTime() >= sinceMs) || fig.built.schedule.some((r) => r.isPast && r.outstanding > 0 && r.paid > 0);
+        const kind = paidSince ? "partial" : "missed";
+        if (kind === "partial") partial++; else missed++;
+        overdue.push({ row: l.id, name: l.borrowers.name, loan: l.loan_name, bank, contact: l.borrowers.contact || "", amount: round2(fig.arrears), balance: round2(fig.balance), daysOverdue: days, bucket: key, kind, since: fmtDate(oldest.dueDateObj, "MM/dd/yyyy") });
+      }
+      for (const r of fig.built.schedule) {
+        if (r.isPast || r.outstanding <= 0) continue;
+        const d0 = day0(r.dueDateObj);
+        if (d0.getTime() < now.getTime() || d0.getTime() > weekEnd.getTime()) continue;
+        const isToday = d0.getTime() === now.getTime();
+        if (isToday) { dueToday++; dueTodayAmount += r.outstanding; } else { dueWeek++; dueWeekAmount += r.outstanding; }
+        due.push({ row: l.id, name: l.borrowers.name, loan: l.loan_name, bank, contact: l.borrowers.contact || "", amount: round2(r.outstanding), dueDate: fmtDate(d0, "MM/dd/yyyy"), when: isToday ? "today" : "week", sort: d0.getTime() });
+        break;   // only the next unpaid cycle of each loan
+      }
+    }
+    const expectedNow = expectedBy[thisMonth] || 0, collectedNow = collectedBy[thisMonth] || 0;
+    return {
+      success: true, asOf: fmtDate(now, "MM/dd/yyyy"), thisMonthLabel: `${MONTHS[now.getMonth()]} ${now.getFullYear()}`,
+      kpi: {
+        expected: round2(expectedNow), collected: round2(collectedNow), efficiency: expectedNow > 0 ? Math.round((collectedNow / expectedNow) * 100) : null,
+        overdue: round2(overdueTotal), overdueLoans: overdue.length, partial, missed,
+        dueToday, dueTodayAmount: round2(dueTodayAmount), dueWeek, dueWeekAmount: round2(dueWeekAmount),
+      },
+      aging: Object.fromEntries(Object.entries(buckets).map(([k, v]) => [k, { amount: round2(v.amount), loans: v.loans }])) as Record<"d30" | "d60" | "d90" | "d90p", { amount: number; loans: number }>,
+      months: months.map((k) => ({ key: k, label: monthLabel(k), expected: round2(expectedBy[k]), collected: round2(collectedBy[k]) })),
+      overdue: overdue.sort((a, b) => b.daysOverdue - a.daysOverdue || b.amount - a.amount),
+      due: due.sort((a, b) => a.sort - b.sort).map(({ sort, ...x }) => x),
+      collectors: Object.values(collectors).map((c) => ({ name: c.name, count: c.count, amount: round2(c.amount), thisMonth: round2(c.byMonth[thisMonth] || 0), byMonth: months.map((k) => round2(c.byMonth[k] || 0)) })).sort((a, b) => b.amount - a.amount),
+      banks: Array.from(new Set(items.map((i) => i.bank).filter(Boolean))).sort(),
+    };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/* ---- cash flow & expenses ---- */
+
+const CASH_KINDS: Record<string, { label: string; direction: "in" | "out" }> = {
+  capital_in: { label: "Capital added", direction: "in" },
+  other_income: { label: "Other income", direction: "in" },
+  expense: { label: "Expense", direction: "out" },
+  owner_withdrawal: { label: "Owner withdrawal", direction: "out" },
+  other_outflow: { label: "Other outflow", direction: "out" },
+};
+const CASH_TABLE_MSG = "Cash flow isn't set up yet. Run cashflow-phase3.sql in Supabase, then refresh.";
+const isMissingCash = (err: any) => !!err && /cash_entries|does not exist|schema cache/i.test(err.message || "");
+const cashSnapshot = (r: any) => ({ entry_date: r.entry_date, kind: r.kind, category: r.category, description: r.description, amount: Number(r.amount), reference: r.reference });
+
+function cleanCashInput(d: any): { ok: true; v: { entry_date: string; kind: string; category: string; description: string; amount: number; reference: string } } | { ok: false; msg: string } {
+  d = d || {};
+  if (!CASH_KINDS[d.kind]) return { ok: false, msg: "Choose what kind of entry this is." };
+  const amount = round2(Number(d.amount));
+  if (!Number.isFinite(amount) || amount <= 0) return { ok: false, msg: "Enter an amount greater than 0." };
+  if (amount > 1_000_000_000) return { ok: false, msg: "That amount is too large." };
+  const date = String(d.date || d.entry_date || "").slice(0, 10);
+  const t = new Date(date + "T00:00:00Z");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== date) return { ok: false, msg: "Choose a real date." };
+  if (new Date(date + "T00:00:00").getTime() > today().getTime() + 24 * 3600 * 1000) return { ok: false, msg: "The date can't be in the future." };
+  const category = String(d.category || "").trim(), description = String(d.description || "").trim(), reference = String(d.reference || "").trim();
+  if (category.length > 60 || description.length > 200 || reference.length > 60) return { ok: false, msg: "Category, description or reference is too long." };
+  if (d.kind === "expense" && !category) return { ok: false, msg: "Choose a category for the expense (rent, salary, internet...)." };
+  return { ok: true, v: { entry_date: date, kind: d.kind, category, description, amount, reference } };
+}
+
+async function addCashEntry(d: any) {
+  try {
+    const c = cleanCashInput(d);
+    if (!c.ok) return { success: false, msg: c.msg };
+    const { data: same, error: sErr } = await db().from("cash_entries").select("*").eq("entry_date", c.v.entry_date).eq("kind", c.v.kind);
+    if (sErr) return { success: false, msg: isMissingCash(sErr) ? CASH_TABLE_MSG : sErr.message };
+    const twin = (same || []).find((r: any) => r.status !== "voided" && Number(r.amount) === c.v.amount && (c.v.reference ? String(r.reference).toLowerCase() === c.v.reference.toLowerCase() : r.created_at && Date.now() - new Date(r.created_at).getTime() < 120000));
+    if (twin) return { success: false, msg: c.v.reference ? `An entry with reference "${c.v.reference}", the same date, kind and amount already exists.` : "The same entry was just saved a moment ago. Check the list before adding it again." };
+    const { data, error } = await db().from("cash_entries").insert({ ...c.v, created_by: getContext().actor || "system" }).select().single();
+    if (error) return { success: false, msg: isMissingCash(error) ? CASH_TABLE_MSG : error.message };
+    await audit({ action: "cash.create", entity: "cash_entry", entityId: data && data.id, neu: c.v });
+    return { success: true, id: data && data.id };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/** Corrects an entry. A reason is required and the old and new values go to the audit log. Voided entries can't be edited. */
+async function updateCashEntry(id: number, d: any) {
+  try {
+    const why = String((d && d.reason) || "").trim();
+    if (why.length < 5) return { success: false, msg: "Give a short reason for the change." };
+    const c = cleanCashInput(d);
+    if (!c.ok) return { success: false, msg: c.msg };
+    const { data: was, error: gErr } = await db().from("cash_entries").select("*").eq("id", Number(id)).maybeSingle();
+    if (gErr) return { success: false, msg: isMissingCash(gErr) ? CASH_TABLE_MSG : gErr.message };
+    if (!was) return { success: false, msg: "Entry not found." };
+    if (was.status === "voided") return { success: false, msg: "A voided entry can't be edited." };
+    const dd = diff(cashSnapshot(was), c.v);
+    if (!dd.changed.length) return { success: false, msg: "Nothing was changed." };
+    const { error } = await db().from("cash_entries").update({ ...c.v, updated_at: new Date().toISOString() }).eq("id", was.id).eq("status", "active");
+    if (error) return { success: false, msg: error.message };
+    await audit({ action: "cash.update", entity: "cash_entry", entityId: was.id, old: dd.old, neu: dd.neu, reason: why });
+    return { success: true };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/** Voids an entry (never deletes it). Needs a reason and the admin's own password. */
+async function voidCashEntry(id: number, reason: string, confirmPassword?: string) {
+  try {
+    const why = String(reason || "").trim();
+    if (why.length < 5) return { success: false, msg: "Give a short reason for voiding this entry." };
+    const bad = await reauthenticate(getContext().actor, confirmPassword);
+    if (bad) return { success: false, msg: bad };
+    const { data: was, error: gErr } = await db().from("cash_entries").select("*").eq("id", Number(id)).maybeSingle();
+    if (gErr) return { success: false, msg: isMissingCash(gErr) ? CASH_TABLE_MSG : gErr.message };
+    if (!was) return { success: false, msg: "Entry not found." };
+    if (was.status === "voided") return { success: false, msg: "That entry was already voided." };
+    const { data: won, error } = await db().from("cash_entries")
+      .update({ status: "voided", voided_at: new Date().toISOString(), voided_by: getContext().actor || "system", void_reason: why.slice(0, 500), updated_at: new Date().toISOString() })
+      .eq("id", was.id).eq("status", "active").select("id");
+    if (error) return { success: false, msg: error.message };
+    if (!won || !won.length) return { success: false, msg: "That entry was already voided." };
+    await audit({ action: "cash.void", entity: "cash_entry", entityId: was.id, old: { ...cashSnapshot(was), status: "active" }, neu: { status: "voided" }, reason: why });
+    return { success: true };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/**
+ * Money in and out, by month. Loan payments and loan releases are read from the loans themselves (never retyped), so they can't disagree.
+ *  - Only the interest, fees and penalties/late fees inside a payment are INCOME. The part that gives the loan principal back is not
+ *    income, and neither are capital you put in or take out. Waivers are not cash.
+ *  - Cash basis: a payment counts in the month it was received, a release in the month the loan started.
+ */
+async function getCashFlow(f?: { from?: string; to?: string }) {
+  try {
+    const { items } = await loadPortfolio();
+    const { data: entriesRaw, error } = await db().from("cash_entries").select("*").order("entry_date", { ascending: false });
+    const cashReady = !error;
+    if (error && !isMissingCash(error)) return { success: false, msg: error.message };
+    const entries = cashReady ? (entriesRaw || []) : [];
+    const now = today();
+    const toKey = /^\d{4}-\d{2}/.test(String(f?.to || "")) ? String(f!.to).slice(0, 7) : monthKey(now);
+    const [ty, tm] = toKey.split("-").map(Number);
+    const fromKey = /^\d{4}-\d{2}/.test(String(f?.from || "")) ? String(f!.from).slice(0, 7) : monthKey(new Date(ty, tm - 12, 1));
+    const keys: string[] = [];
+    { let [y, m] = fromKey.split("-").map(Number); while (`${y}-${String(m).padStart(2, "0")}` <= toKey && keys.length < 60) { keys.push(`${y}-${String(m).padStart(2, "0")}`); m++; if (m > 12) { m = 1; y++; } } }
+
+    const blank = () => ({ collected: 0, principalBack: 0, interest: 0, fees: 0, charges: 0, advance: 0, releases: 0, capitalIn: 0, otherIncome: 0, expenses: 0, withdrawals: 0, otherOut: 0 });
+    const by: Record<string, ReturnType<typeof blank>> = {}, before = blank();
+    const slot = (k: string) => (k < fromKey ? before : by[k] || (k <= toKey ? (by[k] = blank()) : null));
+    for (const k of keys) by[k] = blank();
+    for (const { l, fig } of items) {
+      const rel = slot(monthKey(day0(l.start_date))); if (rel) rel.releases += Number(l.principal) || 0;
+      const mn = fig.money;
+      for (const a of mn.applied) {
+        if (!a.date) continue;
+        const s = slot(monthKey(day0(a.date))); if (!s) continue;
+        const inst = a.toInstalments;
+        s.collected += a.toCharges + inst + (a.extra || 0);
+        s.charges += a.toCharges; s.interest += inst * mn.interestRatio; s.fees += inst * mn.feeRatio;
+        s.principalBack += inst * (1 - mn.interestRatio - mn.feeRatio); s.advance += a.extra || 0;
+      }
+    }
+    for (const e of entries) {
+      if (e.status === "voided") continue;
+      const s = slot(String(e.entry_date).slice(0, 7)); if (!s) continue;
+      const a = Number(e.amount) || 0;
+      if (e.kind === "capital_in") s.capitalIn += a; else if (e.kind === "other_income") s.otherIncome += a;
+      else if (e.kind === "expense") s.expenses += a; else if (e.kind === "owner_withdrawal") s.withdrawals += a; else if (e.kind === "other_outflow") s.otherOut += a;
+    }
+    const inflow = (s: ReturnType<typeof blank>) => s.collected + s.capitalIn + s.otherIncome;
+    const outflow = (s: ReturnType<typeof blank>) => s.releases + s.expenses + s.withdrawals + s.otherOut;
+    let running = round2(inflow(before) - outflow(before));
+    const opening = running;
+    const months = keys.map((k) => {
+      const s = by[k]; const net = inflow(s) - outflow(s); running = round2(running + net);
+      const income = s.interest + s.fees + s.charges + s.otherIncome;
+      return { key: k, label: monthLabel(k), collected: round2(s.collected), principalBack: round2(s.principalBack), interest: round2(s.interest), fees: round2(s.fees), charges: round2(s.charges), advance: round2(s.advance),
+        releases: round2(s.releases), capitalIn: round2(s.capitalIn), otherIncome: round2(s.otherIncome), expenses: round2(s.expenses), withdrawals: round2(s.withdrawals), otherOut: round2(s.otherOut),
+        inflow: round2(inflow(s)), outflow: round2(outflow(s)), net: round2(net), balance: running, income: round2(income), profit: round2(income - s.expenses) };
+    });
+    const sum = (k: keyof (typeof months)[number]) => round2(months.reduce((a, m) => a + (Number(m[k]) || 0), 0));
+    const inRange = (e: any) => { const k = String(e.entry_date).slice(0, 7); return k >= fromKey && k <= toKey; };
+    const byCategory: Record<string, number> = {};
+    for (const e of entries) if (e.kind === "expense" && e.status !== "voided" && inRange(e)) byCategory[e.category || "Other"] = (byCategory[e.category || "Other"] || 0) + Number(e.amount);
+    return {
+      success: true, ready: cashReady, from: fromKey, to: toKey, opening, closing: running,
+      totals: { collected: sum("collected"), principalBack: sum("principalBack"), interest: sum("interest"), fees: sum("fees"), charges: sum("charges"), releases: sum("releases"), capitalIn: sum("capitalIn"), otherIncome: sum("otherIncome"),
+        expenses: sum("expenses"), withdrawals: sum("withdrawals"), otherOut: sum("otherOut"), inflow: sum("inflow"), outflow: sum("outflow"), net: sum("net"), income: sum("income"), profit: sum("profit") },
+      months,
+      expensesByCategory: Object.entries(byCategory).map(([category, amount]) => ({ category, amount: round2(amount) })).sort((a, b) => b.amount - a.amount),
+      categories: Array.from(new Set(entries.filter((e: any) => e.category).map((e: any) => String(e.category)))).sort(),
+      kinds: Object.entries(CASH_KINDS).map(([key, v]) => ({ key, label: v.label, direction: v.direction })),
+      entries: entries.filter(inRange).slice(0, 500).map((e: any) => ({ id: e.id, date: String(e.entry_date).slice(0, 10), kind: e.kind, kindLabel: (CASH_KINDS[e.kind] || { label: e.kind }).label, category: e.category || "", description: e.description || "",
+        amount: Number(e.amount), reference: e.reference || "", status: e.status, voidReason: e.void_reason || "", voidedBy: e.voided_by || "", createdBy: e.created_by || "" })),
+    };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/* ---- exports ---- */
+
+const EXPORTS: Record<string, { label: string; pii: boolean }> = {
+  active_loans: { label: "Active loans", pii: true },
+  completed_loans: { label: "Completed loans", pii: true },
+  overdue_loans: { label: "Overdue loans", pii: true },
+  payments: { label: "Payments and waivers", pii: false },
+  collections_monthly: { label: "Collections by month", pii: false },
+  loan_releases: { label: "Loan releases", pii: false },
+  cash_flow: { label: "Cash flow by month", pii: false },
+  cash_entries: { label: "Expenses and other cash entries", pii: false },
+  borrower_summary: { label: "Borrower summary", pii: true },
+  audit_log: { label: "Audit log", pii: false },
+};
+
+/** One CSV cell. Text that a spreadsheet could run as a formula (starts with = + - @) is neutralised with a leading apostrophe. */
+function csvCell(v: any): string {
+  if (v === null || v === undefined) return "";
+  let s = typeof v === "number" ? String(v) : String(v);
+  if (typeof v !== "number" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+function toCsv(headers: string[], rows: any[][]) {
+  return "﻿" + [headers, ...rows].map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+/**
+ * Builds a CSV (opens in Excel). Admin only; every export is written to the audit log with what was exported and how many rows;
+ * limited to 20 an hour; exports that contain borrowers' contact details also need the admin's own password.
+ */
+async function exportReport(kind: string, opts?: { from?: string; to?: string; confirmPassword?: string }) {
+  try {
+    const spec = EXPORTS[kind];
+    if (!spec) return { success: false, msg: "Unknown report." };
+    opts = opts || {};
+    const actor = getContext().actor;
+    if (!actor) return { success: false, msg: "Not allowed." };
+    if (spec.pii) { const bad = await reauthenticate(actor, opts.confirmPassword); if (bad) return { success: false, msg: bad }; }
+    const key = `export:acct:${actor}`;
+    const st = await limitStatus(key);
+    if (st.locked) return { success: false, msg: `Too many exports. Try again in ${st.minutes} minute${st.minutes === 1 ? "" : "s"}.` };
+    await limitHit(key, { max: 20, windowMin: 60, lockMin: 60 });
+
+    const inRange = (iso: string) => { const d = String(iso || "").slice(0, 10); return (!opts!.from || d >= opts!.from) && (!opts!.to || d <= opts!.to); };
+    const mmdd = (d: any) => (d ? fmtDate(d, "yyyy-MM-dd") : "");
+    let headers: string[] = [], rows: any[][] = [];
+    const loanRowOf = (l: any, fig: any, bank: string) => [l.borrowers.name, l.borrowers.email, l.borrowers.contact || "", l.loan_name, l.loan_type || "", String(l.start_date).slice(0, 10), Number(l.principal), Number(l.terms), Number(l.monthly_rate), Number(l.monthly_amort), Number(l.total_payable), round2(fig.paid), round2(fig.balance), fig.statusText, fig.next ? fig.next.dueDate : "", bank];
+    const loanHead = ["Borrower", "Email", "Contact", "Loan", "Type", "Start date", "Principal", "Terms (months)", "Monthly rate %", "Monthly amortization", "Total payable", "Paid so far", "Balance", "Status", "Next due", "Bank"];
+
+    if (kind === "audit_log") {
+      const { data, error } = await db().from("audit_log").select("*").order("id", { ascending: false }).limit(5000);
+      if (error) return { success: false, msg: "The audit log isn't set up yet. Run integrity-phase2.sql in Supabase." };
+      headers = ["Time", "Who", "Role", "IP", "Action", "Record type", "Record id", "Loan id", "Old value", "New value", "Reason"];
+      rows = (data || []).filter((r: any) => inRange(r.at)).map((r: any) => [r.at, r.actor, r.actor_role || "", r.ip || "", r.action, r.entity, r.entity_id || "", r.loan_id || "", r.old_value ? JSON.stringify(r.old_value) : "", r.new_value ? JSON.stringify(r.new_value) : "", r.reason || ""]);
+    } else if (kind === "cash_entries") {
+      const { data, error } = await db().from("cash_entries").select("*").order("entry_date", { ascending: false });
+      if (error) return { success: false, msg: isMissingCash(error) ? CASH_TABLE_MSG : error.message };
+      headers = ["Date", "Kind", "Category", "Description", "Amount", "Reference", "Status", "Void reason", "Entered by"];
+      rows = (data || []).filter((e: any) => inRange(e.entry_date)).map((e: any) => [String(e.entry_date).slice(0, 10), (CASH_KINDS[e.kind] || { label: e.kind }).label, e.category, e.description, Number(e.amount), e.reference, e.status, e.void_reason || "", e.created_by]);
+    } else if (kind === "cash_flow") {
+      const r: any = await getCashFlow({ from: opts.from, to: opts.to });
+      if (!r.success) return { success: false, msg: r.msg };
+      headers = ["Month", "Collected", "of which principal returned", "of which interest", "of which fees", "of which penalties & late fees", "Capital added", "Other income", "Loan releases", "Expenses", "Owner withdrawals", "Other outflows", "Net cash flow", "Cash balance", "Income (cash basis)", "Profit (income - expenses)"];
+      rows = r.months.map((m: any) => [m.key, m.collected, m.principalBack, m.interest, m.fees, m.charges, m.capitalIn, m.otherIncome, m.releases, m.expenses, m.withdrawals, m.otherOut, m.net, m.balance, m.income, m.profit]);
+    } else {
+      const { items, meta } = await loadPortfolio();
+      if (kind === "active_loans" || kind === "completed_loans") {
+        headers = loanHead; rows = items.filter((i) => (kind === "completed_loans") === i.closed).map((i) => loanRowOf(i.l, i.fig, i.bank));
+      } else if (kind === "overdue_loans") {
+        const now = today();
+        headers = [...loanHead, "Overdue amount", "Days overdue"];
+        rows = items.filter((i) => !i.closed && i.fig.arrears > 0).map((i) => {
+          const oldest = i.fig.built.schedule.find((r) => r.isPast && r.outstanding > 0);
+          return [...loanRowOf(i.l, i.fig, i.bank), round2(i.fig.arrears), oldest ? Math.max(1, Math.ceil((now.getTime() - day0(oldest.dueDateObj).getTime()) / 86400000)) : ""];
+        });
+      } else if (kind === "payments") {
+        headers = ["Date", "Borrower", "Loan", "For month", "Amount", "Reference", "Method", "Type", "Status", "Recorded by"];
+        const loanOf = new Map<number, any>(items.map((i) => [i.l.id, i.l]));
+        rows = Array.from(meta.values()).filter((p: any) => inRange(p.paid_date)).sort((x: any, y: any) => String(x.paid_date).localeCompare(String(y.paid_date)) || x.id - y.id).map((p: any) => {
+          const ln = loanOf.get(p.loan_id);
+          return [String(p.paid_date).slice(0, 10), ln?.borrowers?.name || "", ln?.loan_name || "", p.for_month, Number(p.amount), p.receipt_no || "", p.method || "", isWaiver({ method: p.method, receiptNo: p.receipt_no }) ? "Waiver (not cash)" : "Payment", p.status === "reversed" ? "Reversed" : "Active", p.received_by || ""];
+        });
+      } else if (kind === "collections_monthly") {
+        headers = ["Month", "Payments", "Amount received"];
+        const m: Record<string, { n: number; a: number }> = {};
+        for (const i of items) for (const p of i.cash) { if (!p.date || !inRange(mmdd(p.date))) continue; const k = monthKey(day0(p.date)); (m[k] = m[k] || { n: 0, a: 0 }).n++; m[k].a += p.amount; }
+        rows = Object.keys(m).sort().map((k) => [k, m[k].n, round2(m[k].a)]);
+      } else if (kind === "loan_releases") {
+        headers = ["Release date", "Borrower", "Loan", "Amount released", "Processing fee", "Terms (months)", "Monthly rate %", "Bank"];
+        rows = items.filter((i) => inRange(String(i.l.start_date))).sort((a, b) => String(a.l.start_date).localeCompare(String(b.l.start_date)))
+          .map((i) => [String(i.l.start_date).slice(0, 10), i.l.borrowers.name, i.l.loan_name, Number(i.l.principal), Number(i.l.processing_fee), Number(i.l.terms), Number(i.l.monthly_rate), i.bank]);
+      } else if (kind === "borrower_summary") {
+        headers = ["Borrower", "Email", "Contact", "Address", "Loans", "Active loans", "Total borrowed", "Total paid", "Balance", "Overdue amount"];
+        const b = new Map<string, any>();
+        for (const i of items) {
+          const e = b.get(i.l.borrower_id) || { name: i.l.borrowers.name, email: i.l.borrowers.email, contact: i.l.borrowers.contact || "", address: i.l.borrowers.address || "", loans: 0, active: 0, borrowed: 0, paid: 0, balance: 0, overdue: 0 };
+          e.loans++; if (!i.closed) e.active++; e.borrowed += Number(i.l.principal) || 0; e.paid += i.fig.paid; e.balance += i.fig.balance; e.overdue += i.closed ? 0 : i.fig.arrears;
+          b.set(i.l.borrower_id, e);
+        }
+        rows = Array.from(b.values()).map((e) => [e.name, e.email, e.contact, e.address, e.loans, e.active, round2(e.borrowed), round2(e.paid), round2(e.balance), round2(e.overdue)]);
+      }
+    }
+    const stamp = fmtDate(today(), "yyyy-MM-dd");
+    await audit({ action: "export.run", entity: "export", entityId: kind, neu: { report: spec.label, rows: rows.length, from: opts.from || null, to: opts.to || null, contains_contact_details: spec.pii } });
+    return { success: true, filename: `reycredit-${kind.replace(/_/g, "-")}-${stamp}.csv`, csv: toCsv(headers, rows), rows: rows.length, label: spec.label };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+async function getExportList() {
+  return { success: true, reports: Object.entries(EXPORTS).map(([key, v]) => ({ key, label: v.label, needsPassword: v.pii, ranged: ["payments", "collections_monthly", "loan_releases", "cash_flow", "cash_entries", "audit_log"].includes(key) })) };
+}
+
 /** The audit trail, newest first. Admin only. Filters: action, entity, loanId, free-text q. */
 async function getAuditLog(f?: { action?: string; entity?: string; loanId?: number; q?: string; offset?: number; limit?: number }) {
   try {
@@ -417,12 +787,16 @@ async function getSecurityStatus() {
   const sessionCols = await probe("users", "session_version,active");
   const auditTable = await probe("audit_log", "id");
   const payStatus = await probe("payments", "status");
+  const cashTable = await probe("cash_entries", "id");
+  const receivedBy = await probe("payments", "received_by");
   const missing: string[] = [];
   if (!rateLimits) missing.push("rate_limits");
   if (!resets) missing.push("password_resets");
   if (!sessionCols) missing.push("users.session_version / users.active");
   if (!auditTable) missing.push("audit_log (run integrity-phase2.sql)");
   if (!payStatus) missing.push("payments.status (run integrity-phase2.sql)");
+  if (!cashTable) missing.push("cash_entries (run cashflow-phase3.sql)");
+  if (!receivedBy) missing.push("payments.received_by (run cashflow-phase3.sql)");
   return {
     success: true, ok: missing.length === 0, missing,
     enforced: process.env.REQUIRE_SECURITY_MIGRATION === "1",
@@ -1148,10 +1522,15 @@ async function recordPayment(rowIndex: number, paymentMonth: string, paymentAmou
     const recent = !receiptNo && live.find((p: any) => p.for_month === paymentMonth && Number(p.amount) === amount && String(p.paid_date).slice(0, 10) === iso && p.created_at && Date.now() - new Date(p.created_at).getTime() < 120000);
     if (recent) return { success: false, msg: "The same payment was just recorded a moment ago. Check the payment history before entering it again." };
 
-    const { data: inserted, error } = await db().from("payments").insert({
+    const row: Record<string, any> = {
       loan_id: rowIndex, for_month: paymentMonth, amount,
       paid_date: iso, receipt_no: receipt, method: paymentMethod || "Cash",
-    }).select().single();
+    };
+    const who = getContext().actor;
+    let ins = await db().from("payments").insert(who ? { ...row, received_by: who } : row).select().single();
+    // before cashflow-phase3.sql there is no received_by column: record the payment anyway
+    if (ins.error && who && /received_by/i.test(ins.error.message || "")) ins = await db().from("payments").insert(row).select().single();
+    const { data: inserted, error } = ins;
     if (error) return { success: false, msg: /duplicate key|payments_receipt_unique/i.test(error.message) ? "That reference is already recorded on this loan." : error.message };
     await audit({ action: waiver ? "waiver.record" : "payment.record", entity: "payment", entityId: inserted && inserted.id, loanId: rowIndex,
       neu: { for_month: paymentMonth, amount, paid_date: iso, receipt_no: receipt, method: paymentMethod || "Cash", borrower: loanRow.borrowers.name, loan: loanRow.loan_name } });
@@ -2108,6 +2487,7 @@ export {
   getPushStatus, savePushSubscription, removePushSubscription, sendTestPush,
   getProfileRequests, submitProfileRequest, cancelProfileRequest, listProfileRequests, countProfileRequests, decideProfileRequest,
   reversePayment, getAuditLog,
+  getCollectionsDashboard, getCashFlow, addCashEntry, updateCashEntry, voidCashEntry, exportReport, getExportList,
   getLateFeeNoticeInfo, previewLateFeeNotice, sendLateFeeNotice,
   getAnnouncementAudience, previewAnnouncement, sendAnnouncement,
 };

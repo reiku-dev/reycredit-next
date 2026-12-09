@@ -10,16 +10,32 @@ import { money, moneyShort, plural } from "@/lib/client/format";
 import { useCollections } from "@/lib/client/queries";
 import { cn } from "@/lib/client/utils";
 import { MoneyTooltip } from "./reports";
+import { CollectionsDashboard } from "./collections-dashboard";
 
 type Data = NonNullable<ReturnType<typeof useCollections>["data"]>;
 type Payment = { name: string; loan: string; forMonth: string; amount: number; date: string; receiptNo: string; method: string };
 type Bucket = { key: string; label: string; total: number; count: number; payments: Payment[] };
 
 export function Collections() {
+  return (
+    <>
+      <PageHeader title="Collections" description="What is due, what came in, how old the overdue money is, and every peso actually received. Waivers are not cash." />
+      <Tabs defaultValue="dashboard">
+        <TabsList>
+          <TabsTrigger value="dashboard">Dashboard</TabsTrigger>
+          <TabsTrigger value="received">Payments received</TabsTrigger>
+        </TabsList>
+        <TabsContent value="dashboard"><CollectionsDashboard /></TabsContent>
+        <TabsContent value="received"><Received /></TabsContent>
+      </Tabs>
+    </>
+  );
+}
+
+function Received() {
   const { data, isLoading, error, refetch } = useCollections();
   return (
     <>
-      <PageHeader title="Collections" description="Every peso actually received, by the month it arrived or the month it paid for. Waivers are not included." />
       {isLoading ? (
         <div className="space-y-4">
           <StatsSkeleton />

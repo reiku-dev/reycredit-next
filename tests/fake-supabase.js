@@ -67,7 +67,7 @@ function makeFakeDb(tables) {
       single() {
         if (mode === "insert") {
           const id = (rows.reduce((m, r) => Math.max(m, r.id || 0), 0)) + 1;
-          const row = { id, ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...payload };
+          const row = { id, ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "cash_entries" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...payload };
           rows.push(row);
           return Promise.resolve({ data: hydrate(row), error: null });
         }
@@ -80,7 +80,7 @@ function makeFakeDb(tables) {
           const items = Array.isArray(payload) ? payload : [payload];
           const inserted = items.map((p) => {
             const id = (rows.reduce((m, r) => Math.max(m, r.id || 0), 0)) + 1;
-            const row = { id, ...(name === "email_log" ? { created_at: new Date().toISOString() } : {}), ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "profile_requests" ? { created_at: new Date(Date.now() + id).toISOString() } : {}), ...p };
+            const row = { id, ...(name === "email_log" ? { created_at: new Date().toISOString() } : {}), ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "cash_entries" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "profile_requests" ? { created_at: new Date(Date.now() + id).toISOString() } : {}), ...p };
             rows.push(row);
             return row;
           });

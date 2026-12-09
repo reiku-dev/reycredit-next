@@ -12,7 +12,7 @@ import { rpc } from "@/lib/client/rpc";
 
 interface AuditRow { id: number; at: string; actor: string; actorRole: string; ip: string; action: string; entity: string; entityId: string; loanId: number | null; oldValue: unknown; newValue: unknown; reason: string }
 const PAGE = 50;
-const ENTITIES = [["", "Everything"], ["payment", "Payments"], ["loan", "Loans"], ["borrower", "Borrowers"], ["user", "Accounts"], ["config", "Settings"], ["bank", "Banks"]] as const;
+const ENTITIES = [["", "Everything"], ["payment", "Payments"], ["loan", "Loans"], ["borrower", "Borrowers"], ["user", "Accounts"], ["config", "Settings"], ["bank", "Banks"], ["cash_entry", "Cash flow"], ["export", "Exports"]] as const;
 const when = (iso: string) => new Date(iso).toLocaleString("en-PH", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "Asia/Manila" });
 const tone = (a: string): "danger" | "warning" | "info" | "neutral" => (/delete|reverse|declined/.test(a) ? "danger" : /terms|waiver|config|user\./.test(a) ? "warning" : /record|create/.test(a) ? "info" : "neutral");
 

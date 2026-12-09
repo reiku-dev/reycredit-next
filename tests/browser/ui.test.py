@@ -185,7 +185,7 @@ try:
 
         # ---- other admin screens ----
         for path, marker, name in [("/admin/borrowers/new", "What the borrower will pay", "06-new-borrower"), ("/admin/payments", "Choose a loan", "07-payments"),
-                                   ("/admin/reports", "Total receivable", "08-reports"), ("/admin/collections", "Lifetime collected", "09-collections"),
+                                   ("/admin/reports", "Total receivable", "08-reports"), ("/admin/collections", "Collection efficiency", "09-collections"),
                                    ("/admin/credit", "Average score", "10-credit"), ("/admin/emails", "Email log", "11-emails"), ("/admin/settings", "Company name", "12-settings")]:
             ctx, page = session(admin_cookie)
             page.goto(base + path); page.wait_for_selector(f"text={marker}", timeout=15000)
@@ -200,6 +200,60 @@ try:
                 page.click("button[role=tab]:has-text('Profit')"); page.wait_for_selector("text=Where the profit comes from")
                 check("profit tab is available to the admin", True)
             ctx.close()
+
+
+        # ---- Phase 3: collections dashboard, cash flow, exports ----
+        ctx, page = session(admin_cookie, 1366, 900)
+        page.goto(base + "/admin/collections"); page.wait_for_selector("text=Collection efficiency", timeout=15000)
+        page.wait_for_selector("text=Overdue by age")
+        check("the collections dashboard shows aging buckets and the expected-vs-collected chart", "Expected vs collected" in page.inner_text("body") and page.locator("[data-testid=aging-d90p]").count() == 1)
+        page.wait_for_selector("text=Overdue loans")
+        n_overdue = page.locator("section:has-text('Overdue loans') tbody tr, div:has(> div:has-text('Overdue loans')) tbody tr").count()
+        page.fill("input[aria-label='Search borrower or loan']", "zzz-no-match"); page.wait_for_selector("text=No overdue loans match these filters.")
+        check("the overdue list can be filtered", True)
+        page.fill("input[aria-label='Search borrower or loan']", "")
+        page.click("button[role=tab]:has-text('Payments received')"); page.wait_for_selector("text=Lifetime collected")
+        check("the old collections view is still on the second tab", True)
+        shot(page, "20-collections-dashboard")
+        ctx.close()
+
+        ctx, page = session(admin_cookie, 1366, 900)
+        page.goto(base + "/admin/cashflow"); page.wait_for_selector("text=Income statement", timeout=15000)
+        check("cash flow explains that principal is not income", "Principal coming back is not income" in page.inner_text("body"))
+        page.click("button:has-text('Add entry')"); page.wait_for_selector("text=Add cash entry")
+        page.fill("#ce-amount", "0"); page.fill("#ce-cat", "Internet")
+        page.click("[role=dialog] button[type=submit]"); page.wait_for_selector("text=Couldn't save")
+        check("a zero amount is refused in the dialog", page.locator("[role=dialog]").count() == 1)
+        page.fill("#ce-amount", "1500"); page.fill("#ce-desc", "Fiber plan"); page.fill("#ce-ref", "INV-77")
+        page.click("[role=dialog] button[type=submit]"); page.wait_for_selector("text=Entry added")
+        page.wait_for_selector("tr:has-text('INV-77')")
+        check("the new expense appears in the list", "Internet" in page.inner_text("tr:has-text('INV-77')"))
+        page.locator("tr:has-text('INV-77') button[aria-label^='Void entry']").click(); page.wait_for_selector("text=Void this entry?")
+        page.fill("#cv-reason", "Entered twice"); page.fill("#cv-pw", "wrong-password")
+        page.click("[role=dialog] button[type=submit]"); page.wait_for_selector("text=Couldn't void")
+        page.fill("#cv-pw", "admin-pass-1"); page.click("[role=dialog] button[type=submit]"); page.wait_for_selector("text=Entry voided")
+        page.wait_for_selector("text=Voided by")
+        check("a voided entry stays in the list with who and why", "Entered twice" in page.inner_text("tr:has-text('INV-77')") and page.locator("tr:has-text('INV-77') button[aria-label^='Edit entry']").count() == 0)
+        shot(page, "21-cashflow")
+        ctx.close()
+
+        ctx, page = session(admin_cookie, 1366, 900)
+        page.goto(base + "/admin/exports"); page.wait_for_selector("text=Payments and waivers", timeout=15000)
+        with page.expect_download() as dl:
+            page.click("button[aria-label='Download Payments and waivers']")
+        path_dl = dl.value.path(); csv_text = open(path_dl, encoding="utf-8-sig").read()
+        check("a no-personal-details export downloads as a CSV", dl.value.suggested_filename.startswith("reycredit-payments-") and csv_text.startswith("Date,Borrower"), csv_text[:80])
+        page.click("button[aria-label='Download Active loans']"); page.wait_for_selector("text=Couldn't export")
+        check("a personal-details export without a password is refused", True)
+        page.fill("#ex-pw", "admin-pass-1")
+        with page.expect_download() as dl2:
+            page.click("button[aria-label='Download Active loans']")
+        check("...and downloads with the password", "Maria Santos" in open(dl2.value.path(), encoding="utf-8-sig").read())
+        shot(page, "22-exports")
+        ctx.close()
+        # an exported file never leaves a trace of the password in the audit log
+        audit_rows = mock_rpc("getAuditLog", {"limit": 50})
+        check("both exports were audited", sum(1 for r in audit_rows["rows"] if r["action"] == "export.run") >= 2 and "admin-pass-1" not in json.dumps(audit_rows))
 
         # ---- command palette, mobile, dark ----
         ctx, page = session(admin_cookie, 390, 800)

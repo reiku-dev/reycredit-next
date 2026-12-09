@@ -150,3 +150,5 @@ Until the SQL is run, the Profile tab stays read-only and the Requests page says
 Run `security-phase1.sql` in Supabase **before** deploying this version. Details, checklist and env var names are in `AUDIT.md`.
 
 Run `integrity-phase2.sql` (after `security-phase1.sql`) before deploying Phase 2: it adds the append-only audit log and payment reversal. See `AUDIT.md` §10.
+
+Run `cashflow-phase3.sql` (after the other two) for Cash flow and "who collected". Until then the dashboard and exports work and Cash flow shows loan money only. See `AUDIT.md` §11.

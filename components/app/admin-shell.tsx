@@ -19,6 +19,8 @@ import {
   Search,
   Settings,
   TrendingUp,
+  Wallet,
+  Download,
 } from "lucide-react";
 import { Brand } from "@/components/app/brand";
 import { CommandMenu } from "@/components/app/command-menu";
@@ -52,6 +54,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     items: [
       { href: "/admin/reports", label: "Reports", icon: BarChart3 },
       { href: "/admin/collections", label: "Collections", icon: TrendingUp },
+      { href: "/admin/cashflow", label: "Cash flow", icon: Wallet },
       { href: "/admin/credit", label: "Credit scores", icon: Gauge },
     ],
   },
@@ -60,6 +63,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     items: [
       { href: "/admin/requests", label: "Requests", icon: UserCog },
       { href: "/admin/audit", label: "Audit log", icon: ScrollText },
+      { href: "/admin/exports", label: "Exports", icon: Download },
       { href: "/admin/emails", label: "Email log", icon: Mail },
       { href: "/admin/settings", label: "Settings", icon: Settings },
     ],
@@ -172,7 +176,7 @@ function SecurityBanner() {
   return (
     <Alert variant="warning" className="mb-4">
       {!s.ok
-        ? <span><b>Security setup is not finished.</b> Run <code>security-phase1.sql</code> in Supabase (missing: {s.missing.join(", ")}). Until then sign-in limits only hold per server and accounts cannot be signed out remotely.</span>
+        ? <span><b>Database setup is not finished.</b> Run the missing SQL files in Supabase: <code>security-phase1.sql</code>, <code>integrity-phase2.sql</code>, <code>cashflow-phase3.sql</code> (missing: {s.missing.join(", ")}). Until then some limits, audit and cash-flow features are off.</span>
         : <span><b>SESSION_SECRET is short.</b> Use a random value of 32 or more characters in Vercel.</span>}
     </Alert>
   );

@@ -129,7 +129,7 @@ Rollback: redeploy the previous Vercel deployment. The SQL is additive, so the o
 ## 9. Plan for the remaining phases
 
 - **Phase 2 — financial integrity:** DONE (§10).
-- **Phase 3 — collections, cash flow, reports:** AR-aging buckets (0-30/31-60/61-90/90+), expected vs actual, due today/week, per-collector; capital/releases/expenses ledger (principal repayment never counted as income); admin-only CSV/Excel exports (audit-logged).
+- **Phase 3 — collections, cash flow, reports:** DONE (§11). Original plan: AR-aging buckets (0-30/31-60/61-90/90+), expected vs actual, due today/week, per-collector; capital/releases/expenses ledger (principal repayment never counted as income); admin-only CSV/Excel exports (audit-logged).
 - **Phase 4 — borrower portal & notifications:** receipts, downloadable statements, notification settings + delivery log + duplicate prevention.
 - **Phase 5 — reconciliation & credit analytics:** manual-verification payment matching (never auto-confirm from a screenshot), explained risk indicators, no auto approve/reject.
 - **Phase 6 — domain, performance, backup docs:** canonical `https://reycredits.com` metadata / canonical / Open Graph, www consistency, Vercel URL kept as fallback, query efficiency, backup & restore runbook, final regression.
@@ -156,3 +156,29 @@ Not done / honest limits:
 - Existing payments recorded before this version have no audit history (the log starts when the migration is run).
 - The audit viewer searches the latest 2,000 records.
 - CSV/Excel export of the audit log comes with the reports work in Phase 3.
+
+## 11. Phase 3 details: collections dashboard, cash flow & expenses, exports
+
+New: `cashflow-phase3.sql`, `features/admin/collections-dashboard.tsx`, `features/admin/cashflow.tsx`, `features/admin/exports.tsx`, `app/admin/cashflow/page.tsx`, `app/admin/exports/page.tsx`, `tests/cashflow.test.js`.
+Changed: `lib/functions.ts` (`getCollectionsDashboard`, `getCashFlow`, `addCashEntry`, `updateCashEntry`, `voidCashEntry`, `exportReport`, `getExportList`; `recordPayment` now stores who recorded the payment; status check),
+`features/admin/collections.tsx` (Dashboard tab; the old view is the "Payments received" tab), `components/app/admin-shell.tsx` (Cash flow, Exports links; banner text), `features/admin/audit-log.tsx` (Cash flow / Exports filters), test harness, `run-in-supabase.sql`.
+`lib/engine.ts` is **unchanged**; every figure comes from the engine's own `liveLoanFigures`.
+
+Database (additive only): table `cash_entries` (RLS on, DELETE/TRUNCATE refused by trigger), `payments.received_by`.
+
+What it does:
+- **Collections dashboard:** expected vs collected this month and for 6 months, overdue total, due today / next 7 days, partial vs missed, AR aging (1-30 / 31-60 / 61-90 / 90+ days), per-collector totals, bank and search filters. Each loan's whole overdue amount goes in the bucket of its oldest unpaid due date, so the buckets always add up to the overdue total (checked by a test).
+  *Partial* = paid something since the oldest unpaid due date; *missed* = nothing since.
+- **Cash flow:** monthly money in and out, running balance, income statement. Loan payments and releases are read from the loans, never retyped. Only the interest, fees and penalties inside a payment are income: **principal returned, capital added and owner withdrawals are not income** (tested). Waivers and reversed payments never count. Cash basis: a payment counts in the month received, a release in the month the loan started.
+- **Entries:** capital, expenses, owner withdrawals, other income/outflow. Editing needs a reason; **voiding** needs a reason and your password; nothing is deleted. All three are in the audit log.
+- **Exports (CSV, opens in Excel):** active, completed and overdue loans, payments, collections by month, releases, cash flow, cash entries, borrower summary, audit log. Admin only, audit-logged (report, row count, date range; never the data), 20 per hour, and reports with borrowers' contact details need your password. Cells that start with = + - @ are neutralised against spreadsheet formula injection. Excel-native .xlsx is not offered: CSV only.
+
+Limits (honest):
+- The cash balance starts at zero on the first month of the range, so add your starting capital as an entry for it to equal real cash. It is a bookkeeping view, not a bank reconciliation (that is Phase 5).
+- Payments recorded before this version show as "Not recorded" in the collector table.
+- Per-collector is who *recorded* the payment in the app, not who physically received the cash.
+- The dashboard reads every loan on each load; fine at the current size, to be revisited in Phase 6.
+- Exported files with personal details are only as safe as where you put them. Data Privacy Act obligations (consent, retention, breach notice) are for your lawyer; nothing here claims compliance.
+
+Tests actually run: `npx tsc --noEmit` clean; `npm test` 652 PASS / 0 FAIL (27 files, new `cashflow.test.js` 78 checks); `next build` OK; browser test 114 PASS / 0 FAIL (dashboard, add/void entry with wrong then right password, both export types).
+Manual: run `cashflow-phase3.sql` in Supabase (the app works without it; the banner tells you what is missing, and adding entries says to run it).
