@@ -15,9 +15,10 @@ SHOTS = sys.argv[sys.argv.index("--shots") + 1] if "--shots" in sys.argv else No
 if SHOTS: os.makedirs(SHOTS, exist_ok=True)
 
 env = {**os.environ, "SESSION_SECRET": SECRET}
+app_env = {**env, "SUPABASE_URL": f"http://127.0.0.1:{MOCK}", "SUPABASE_SERVICE_ROLE_KEY": "test-key"}   # the app server checks sessions against the mock's users table
 procs = [
     subprocess.Popen(["npx", "tsx", "tests/browser/mock-backend.js", str(MOCK)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
-    subprocess.Popen(["npx", "next", "start", "-p", str(APP)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
+    subprocess.Popen(["npx", "next", "start", "-p", str(APP)], cwd=ROOT, env=app_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
 ]
 def wait(url):
     for _ in range(120):
@@ -94,8 +95,19 @@ try:
         page.click("button:has-text('Sign in')"); page.wait_for_selector("text=don't match")
         check("wrong password shows a friendly error", True)
         page.click("text=Forgot your password?"); page.wait_for_selector("text=Reset your password")
-        page.fill("#fg-email", "maria@example.com"); page.click("button:has-text('Send PIN')"); page.wait_for_selector("text=new PIN is on its way")
+        page.fill("#fg-email", "maria@example.com"); page.click("button:has-text('Send link')"); page.wait_for_selector("text=reset link is on its way")
         check("forgot password dialog confirms without revealing whether the account exists", True)
+        page.goto(base + "/reset")
+        page.wait_for_selector("text=This link isn")
+        check("the reset page without a link token says so and offers sign-in", page.locator("text=Back to sign in").count() >= 1)
+        page.goto("about:blank"); page.goto(base + "/reset#t=abcdefghijklmnopqrstuvwxyz0123456789")
+        page.wait_for_selector("#rp1")
+        check("the token is taken out of the address bar", "#t=" not in page.url and "abcdefghij" not in page.url)
+        page.fill("#rp1", "short"); page.fill("#rp2", "short"); page.click("button:has-text('Save password')")
+        page.wait_for_selector("text=Use at least 8 characters.")
+        page.fill("#rp1", "Sunrise-pass-42"); page.fill("#rp2", "Sunrise-pass-42"); page.click("button:has-text('Save password')")
+        page.wait_for_selector("text=not valid any more")
+        check("a made-up or used link is refused with a plain message", True)
         ctx.close()
 
         # signed-out visitors are sent to sign in; wrong role is bounced

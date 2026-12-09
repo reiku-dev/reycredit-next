@@ -404,15 +404,15 @@ function Support() {
 }
 
 const pwSchema = z
-  .object({ password: z.string().min(4, "Use at least 4 characters."), confirm: z.string() })
+  .object({ current: z.string().min(1, "Enter your current password or PIN."), password: z.string().min(8, "Use at least 8 characters."), confirm: z.string() })
   .refine((v) => v.password === v.confirm, { message: "The two passwords don't match.", path: ["confirm"] });
 
 function PasswordDialog({ open, onOpenChange, email }: { open: boolean; onOpenChange: (o: boolean) => void; email: string }) {
-  const form = useForm<z.infer<typeof pwSchema>>({ resolver: zodResolver(pwSchema), defaultValues: { password: "", confirm: "" } });
+  const form = useForm<z.infer<typeof pwSchema>>({ resolver: zodResolver(pwSchema), defaultValues: { current: "", password: "", confirm: "" } });
   React.useEffect(() => { if (!open) form.reset(); }, [open, form]);
   const save = useMutation({
     mutationFn: async (v: z.infer<typeof pwSchema>) => {
-      const r = await rpc("changeUserPassword", email, v.password);
+      const r = await rpc("changeUserPassword", email, v.password, v.current);
       if (r !== "Success") throw new Error(String(r).replace(/^Error:\s*/, ""));
     },
     onSuccess: () => { toast.success("Password changed", { description: "Use it the next time you sign in." }); onOpenChange(false); },
@@ -425,9 +425,10 @@ function PasswordDialog({ open, onOpenChange, email }: { open: boolean; onOpenCh
         <form onSubmit={form.handleSubmit((v) => save.mutate(v))} noValidate className="flex min-h-0 flex-1 flex-col">
           <DialogHeader>
             <DialogTitle>Change your password</DialogTitle>
-            <DialogDescription>Choose something only you would know.</DialogDescription>
+            <DialogDescription>At least 8 characters. Other devices that are signed in to your account will be signed out.</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-4">
+            <Field label="Current password or PIN" htmlFor="pw0" error={e.current?.message}><Input id="pw0" type="password" autoComplete="current-password" {...form.register("current")} aria-invalid={!!e.current} /></Field>
             <Field label="New password" htmlFor="pw1" error={e.password?.message}><Input id="pw1" type="password" autoComplete="new-password" {...form.register("password")} aria-invalid={!!e.password} /></Field>
             <Field label="Confirm new password" htmlFor="pw2" error={e.confirm?.message}><Input id="pw2" type="password" autoComplete="new-password" {...form.register("confirm")} aria-invalid={!!e.confirm} /></Field>
           </DialogBody>

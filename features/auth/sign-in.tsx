@@ -180,7 +180,7 @@ function ForgotPasswordDialog({ open, onOpenChange }: { open: boolean; onOpenCha
     try {
       const res = await rpc("resetPasswordToDefault", v.email);
       if (res && res.success) {
-        setResult({ ok: true, text: `${res.msg || "If that email has an account, a new PIN is on its way."} Check your inbox, then sign in with it.` });
+        setResult({ ok: true, text: `${res.msg || "If that email has an account, a reset link is on its way."} Check your inbox and open the link to choose a new password.` });
       } else {
         setResult({ ok: false, text: (res && res.msg) || "Something went wrong." });
       }
@@ -195,7 +195,7 @@ function ForgotPasswordDialog({ open, onOpenChange }: { open: boolean; onOpenCha
         <form onSubmit={form.handleSubmit(onSubmit)} noValidate className="flex min-h-0 flex-1 flex-col">
           <DialogHeader>
             <DialogTitle>Reset your password</DialogTitle>
-            <DialogDescription>We'll email a temporary 4-digit PIN to your registered address.</DialogDescription>
+            <DialogDescription>We'll email a one-time link to your registered address so you can choose a new password.</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
             <Field label="Email" htmlFor="fg-email" error={form.formState.errors.email?.message}>
@@ -208,7 +208,7 @@ function ForgotPasswordDialog({ open, onOpenChange }: { open: boolean; onOpenCha
               Close
             </Button>
             <Button type="submit" loading={form.formState.isSubmitting}>
-              Send PIN
+              Send link
             </Button>
           </DialogFooter>
         </form>

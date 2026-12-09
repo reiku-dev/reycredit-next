@@ -126,26 +126,27 @@ function lateNotice(cfg: Config, lateFee?: number) {
     + (Number(lateFee) > 0 ? ` and a flat late payment fee of <strong>${peso(lateFee)}</strong> for each late month.` : "."));
 }
 
-function resetPinEmail(cfg: Config, { name, email, pin, forced }: { name: string; email: string; pin?: string | null; forced?: boolean }) {
-  const body = title(forced ? "Your new portal PIN" : "Your temporary PIN")
+function resetLinkEmail(cfg: Config, { name, email, link, forced, hours }: { name?: string; email: string; link: string; forced?: boolean; hours?: number }) {
+  const h = hours || 1;
+  const body = title(forced ? "Choose a new password" : "Reset your password")
     + text(forced
-      ? `Hi ${name || email}, we have given every portal account a new, private PIN to keep your loan details safe. Use the PIN below to sign in, then change it right away from your profile. Your old password no longer works.`
-      : `Hi ${name || email}, use the PIN below to sign in, then change it right away from your profile.`)
-    + `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${SURF};border:1px solid ${LINE};border-radius:12px;margin-bottom:20px;">
-        <tr><td style="padding:22px;text-align:center;"><div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.7px;color:${MUTED};">Temporary PIN</div>
-        <div style="font-size:34px;font-weight:700;font-family:${MONO};color:${INK};letter-spacing:9px;margin-top:8px;">${pin}</div></td></tr></table>`
-    + button(cfg, "Sign in to my portal") + support(cfg);
-  return { subject: `Your ${cfg.COMPANY_NAME} ${forced ? "new portal PIN" : "temporary PIN"}`, html: shell(cfg, forced ? "New portal PIN" : "Password reset", body, forced ? "Sent because your portal account was secured." : "If you didn't request this, contact us right away.") };
+      ? `Hi ${name || email}, we have secured your portal account and your old password no longer works. Use the button below to choose a new one. The link works once and expires in ${h} hours.`
+      : `Hi ${name || email}, use the button below to choose a new password. The link works once and expires in ${h} ${h === 1 ? "hour" : "hours"}.`)
+    + `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:20px;"><tr><td style="background:${BRAND};border-radius:9px;text-align:center;"><a href="${link}" style="display:block;padding:13px;color:#fff;text-decoration:none;font-size:14px;font-weight:600;">Choose a new password</a></td></tr></table>`
+    + notice("If you did not ask for this, ignore this email; your current password stays as it is. We will never ask for your password by email or text.")
+    + support(cfg);
+  return { subject: `${forced ? "Choose a new" : "Reset your"} ${cfg.COMPANY_NAME} portal password`, html: shell(cfg, forced ? "New password needed" : "Password reset", body, forced ? "Sent because your portal account was secured." : "If you didn't request this, you can ignore it.") };
 }
 
-function welcomeEmail(cfg: Config, { name, email, loanName, pin }: { name: string; email: string; loanName: string; pin?: string | null }) {
+function welcomeEmail(cfg: Config, { name, email, loanName, link, hours }: { name: string; email: string; loanName: string; link?: string | null; hours?: number }) {
   const body = title(`Welcome to ${cfg.COMPANY_NAME}, ${name}`)
     + text("Your account is ready. Sign in any time to check your balance, due dates and payment history.")
-    + panel("Your portal access", table(row("Portal", `<a href="${cfg.PORTAL_URL}" style="color:${BRAND};text-decoration:none;">${cfg.PORTAL_URL}</a>`) + row("Email", email) + (pin ? row("Your PIN", `<span style="font-family:${MONO};letter-spacing:4px;font-size:16px;font-weight:700;">${pin}</span>`) : row("Password", "Use the PIN from your first welcome email, or tap <strong>Forgot password</strong> on the sign-in page.")))) 
-    + notice("Change your password after your first sign-in. We will never ask for it by email or text.")
-    + attached(`Loan agreement — ${loanName}`, "Review, sign and keep a copy.")
+    + panel("Your portal access", table(row("Portal", `<a href="${cfg.PORTAL_URL}" style="color:${BRAND};text-decoration:none;">${cfg.PORTAL_URL}</a>`) + row("Email", email) + row("Password", link ? "Not set yet \u2014 choose yours with the button below." : "Tap <strong>Forgot password</strong> on the sign-in page to choose one.")))
+    + (link ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:20px;"><tr><td style="background:${BRAND};border-radius:9px;text-align:center;"><a href="${link}" style="display:block;padding:13px;color:#fff;text-decoration:none;font-size:14px;font-weight:600;">Set my password</a></td></tr></table>` + text(`This link works once and expires in ${hours || 72} hours. After that, use Forgot password on the sign-in page.`) : "")
+    + notice("We will never ask for your password by email or text.")
+    + attached(`Loan agreement \u2014 ${loanName}`, "Review, sign and keep a copy.")
     + button(cfg, "Open my portal") + support(cfg);
-  return { subject: `Welcome to ${cfg.COMPANY_NAME} — your portal is ready`, html: shell(cfg, "Account created", body, "Sent because a loan account was opened in your name.") };
+  return { subject: `Welcome to ${cfg.COMPANY_NAME} \u2014 your portal is ready`, html: shell(cfg, "Account created", body, "Sent because a loan account was opened in your name.") };
 }
 
 function newLoanEmail(cfg: Config, { name, loanName, principal, monthlyRate, fee, totalInterest, totalPayable, terms, monthlyAmort, dueDateStr, lateFee }: { name: string; loanName: string; principal: number; monthlyRate: string | number; fee: number; totalInterest: number; totalPayable: number; terms: number; monthlyAmort: number; dueDateStr: string; lateFee?: number }) {
@@ -320,4 +321,4 @@ function profileDecisionEmail(cfg: Config, { name, approved, rows, note }: { nam
   return { subject: approved ? "Your profile details were updated" : "About your profile change request", html: shell(cfg, "Profile", body, "Sent because you asked to change your profile.") };
 }
 
-export { profileRequestEmail, profileDecisionEmail, announcementEmail, lateFeeNoticeEmail, resetPinEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };
+export { profileRequestEmail, profileDecisionEmail, announcementEmail, lateFeeNoticeEmail, resetLinkEmail, welcomeEmail, newLoanEmail, statementEmail, reminderEmail, receiptEmail };

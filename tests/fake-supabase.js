@@ -19,6 +19,8 @@ function makeFakeDb(tables) {
         if (f.op === "ilike") out = out.filter(r => (r[f.col]||"").toLowerCase() === String(f.val).toLowerCase());
         if (f.op === "in") out = out.filter(r => f.val.includes(r[f.col]));
         if (f.op === "gte") out = out.filter(r => r[f.col] >= f.val);
+        if (f.op === "lt") out = out.filter(r => r[f.col] != null && r[f.col] < f.val);
+        if (f.op === "is") out = out.filter(r => (r[f.col] == null) === (f.val === null));
       }
       return out;
     }
@@ -50,6 +52,8 @@ function makeFakeDb(tables) {
       ilike(col, val) { filters.push({ op: "ilike", col, val }); return api; },
       in(col, val) { filters.push({ op: "in", col, val }); return api; },
       gte(col, val) { filters.push({ op: "gte", col, val }); return api; },
+      lt(col, val) { filters.push({ op: "lt", col, val }); return api; },
+      is(col, val) { filters.push({ op: "is", col, val }); return api; },
       order(col, opts) { orderBy = { col, asc: !(opts && opts.ascending === false) }; return api; },
       limit(n) { limitN = n; return api; },
       insert(obj) { mode = "insert"; payload = obj; return api; },

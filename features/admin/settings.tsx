@@ -268,51 +268,64 @@ function BankDialog({ target, onClose, onSaved }: { target: BankItem | "new" | n
 
 /* ---------------- Sign-ins ---------------- */
 
+type PeopleAction = { kind: "password" | "active" | "weak"; row?: number; email?: string; active?: boolean };
+
 function PeopleTab() {
   const users = useUsers();
   const qc = useQueryClient();
   const audit = useQuery({ queryKey: ["weakAudit"], queryFn: () => rpcRead("auditWeakPasswords") });
-  const [pw, setPw] = React.useState<{ row: number; email: string } | null>(null);
+  const [act, setAct] = React.useState<PeopleAction | null>(null);
   const [value, setValue] = React.useState("");
+  const [confirm, setConfirm] = React.useState("");
+  const close = () => { setAct(null); setValue(""); setConfirm(""); };
 
-  const sendPin = useMutation({
+  const sendLink = useMutation({
     mutationFn: async (email: string) => {
       const r = await rpc("resetPasswordToDefault", email);
       if (!r.success) throw new Error(r.msg || "Couldn't send.");
       return r.msg;
     },
-    onSuccess: (m) => toast.success("New PIN sent", { description: m }),
+    onSuccess: (m) => toast.success("Reset link sent", { description: m }),
     onError: (e: Error) => toast.error("Couldn't send", { description: e.message }),
   });
-  const fixWeak = useMutation({
+  const run = useMutation({
     mutationFn: async () => {
-      const r = await rpcRead("resetWeakPasswords");
-      return r as { changed: number; emailed: number; failed: string[] };
+      if (!act) return null;
+      if (act.kind === "weak") {
+        const r = await rpc("resetWeakPasswords", confirm) as { success: boolean; msg?: string; changed?: number; emailed?: number; failed?: string[] };
+        if (!r.success) throw new Error(r.msg || "Couldn't reset.");
+        return r;
+      }
+      if (act.kind === "password") {
+        if (value.length < 8) throw new Error("Use at least 8 characters (12 for an admin).");
+        const r = await rpc("updateUserAdmin", act.row as number, { password: value, confirmPassword: confirm });
+        if (!r.success) throw new Error((r as { msg?: string }).msg || "Couldn't save.");
+        return null;
+      }
+      const r = await rpc("updateUserAdmin", act.row as number, { active: !!act.active, confirmPassword: confirm });
+      if (!r.success) throw new Error((r as { msg?: string }).msg || "Couldn't save.");
+      return null;
     },
     onSuccess: (r) => {
-      void qc.invalidateQueries({ queryKey: ["weakAudit"] });
-      toast.success(`${r.changed} PIN${r.changed === 1 ? "" : "s"} replaced`, { description: `${r.emailed} emailed${r.failed.length ? `, ${r.failed.length} failed` : ""}.` });
+      if (act?.kind === "weak" && r) {
+        toast.success(`${r.changed} account${r.changed === 1 ? "" : "s"} secured`, { description: `${r.emailed} emailed a link to choose a new password${r.failed && r.failed.length ? `, ${r.failed.length} failed` : ""}.` });
+        void qc.invalidateQueries({ queryKey: ["weakAudit"] });
+      } else if (act?.kind === "password") toast.success("Password changed", { description: "That account was signed out everywhere." });
+      else toast.success(act?.active ? "Account activated" : "Account deactivated");
+      void qc.invalidateQueries({ queryKey: ["users"] });
+      close();
     },
-    onError: (e: Error) => toast.error("Couldn't reset", { description: e.message }),
-  });
-  const setPassword = useMutation({
-    mutationFn: async () => {
-      if (!pw) return;
-      if (value.length < 4) throw new Error("Use at least 4 characters.");
-      const r = await rpc("updateUserAdmin", pw.row, { password: value });
-      if (!r.success) throw new Error((r as { msg?: string }).msg || "Couldn't save.");
-    },
-    onSuccess: () => { toast.success("Password changed"); setPw(null); setValue(""); },
     onError: (e: Error) => toast.error("Couldn't save", { description: e.message }),
   });
+  const title = act?.kind === "weak" ? "Secure weak accounts" : act?.kind === "active" ? (act.active ? "Activate account" : "Deactivate account") : "Set a new password";
 
   return (
     <div className="space-y-5">
       {audit.data && audit.data.count > 0 ? (
         <Alert variant="warning" className="items-start">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <span><b>{audit.data.count}</b> of {audit.data.total} borrowers still use the old default password. Give each a random PIN and email it to them.</span>
-            <Button size="sm" onClick={() => fixWeak.mutate()} loading={fixWeak.isPending}>Replace and email</Button>
+            <span><b>{audit.data.count}</b> of {audit.data.total} borrowers still use the old default password. Their old password stops working now, and each gets an emailed link to choose a new one.</span>
+            <Button size="sm" onClick={() => setAct({ kind: "weak" })}>Secure and email</Button>
           </div>
         </Alert>
       ) : null}
@@ -320,17 +333,23 @@ function PeopleTab() {
         {users.isLoading ? <div className="p-5"><Skeleton className="h-24" /></div> : users.error ? <ErrorState error={users.error} onRetry={() => void users.refetch()} /> : (
           <Table>
             <TableHeader>
-              <TableRow><TableHead>Email</TableHead><TableHead>Role</TableHead><TableHead className="w-56" /></TableRow>
+              <TableRow><TableHead>Email</TableHead><TableHead>Role</TableHead><TableHead className="w-72" /></TableRow>
             </TableHeader>
             <TableBody>
               {(users.data ?? []).map((u) => (
                 <TableRow key={u.row}>
                   <TableCell className="font-medium">{u.email}</TableCell>
-                  <TableCell>{u.role === "ADMIN" ? <Badge variant="info">Admin</Badge> : <Badge variant="neutral">Borrower</Badge>}</TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      {u.role === "ADMIN" ? <Badge variant="info">Admin</Badge> : <Badge variant="neutral">Borrower</Badge>}
+                      {u.active === false ? <Badge variant="danger">Deactivated</Badge> : null}
+                    </div>
+                  </TableCell>
                   <TableCell>
                     <div className="flex justify-end gap-2">
-                      {u.role !== "ADMIN" ? <Button variant="outline" size="sm" onClick={() => sendPin.mutate(u.email)} disabled={sendPin.isPending}>Email new PIN</Button> : null}
-                      <Button variant="outline" size="sm" onClick={() => { setPw({ row: u.row, email: u.email }); setValue(""); }}>Set password</Button>
+                      {u.role !== "ADMIN" ? <Button variant="outline" size="sm" onClick={() => sendLink.mutate(u.email)} disabled={sendLink.isPending}>Email reset link</Button> : null}
+                      <Button variant="outline" size="sm" onClick={() => { setAct({ kind: "password", row: u.row, email: u.email }); setValue(""); setConfirm(""); }}>Set password</Button>
+                      <Button variant="outline" size="sm" onClick={() => { setAct({ kind: "active", row: u.row, email: u.email, active: u.active === false }); setConfirm(""); }}>{u.active === false ? "Activate" : "Deactivate"}</Button>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -339,19 +358,20 @@ function PeopleTab() {
           </Table>
         )}
       </SectionCard>
-      <Dialog open={!!pw} onOpenChange={(o) => !o && setPw(null)}>
+      <Dialog open={!!act} onOpenChange={(o) => !o && close()}>
         <DialogContent size="sm">
-          <form onSubmit={(e) => { e.preventDefault(); setPassword.mutate(); }} className="flex min-h-0 flex-1 flex-col">
+          <form onSubmit={(e) => { e.preventDefault(); run.mutate(); }} className="flex min-h-0 flex-1 flex-col">
             <DialogHeader>
-              <DialogTitle>Set a new password</DialogTitle>
-              <DialogDescription>{pw?.email}</DialogDescription>
+              <DialogTitle>{title}</DialogTitle>
+              <DialogDescription>{act?.email || "Confirm with your own password to continue."}</DialogDescription>
             </DialogHeader>
-            <DialogBody>
-              <Field label="New password" htmlFor="np"><Input id="np" type="text" autoComplete="off" value={value} onChange={(e) => setValue(e.target.value)} /></Field>
+            <DialogBody className="space-y-4">
+              {act?.kind === "password" ? <Field label="New password" htmlFor="np"><Input id="np" type="text" autoComplete="off" value={value} onChange={(e) => setValue(e.target.value)} /></Field> : null}
+              <Field label="Your password (to confirm)" htmlFor="cp"><Input id="cp" type="password" autoComplete="current-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} /></Field>
             </DialogBody>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setPw(null)}>Cancel</Button>
-              <Button type="submit" loading={setPassword.isPending}>Save</Button>
+              <Button type="button" variant="outline" onClick={close}>Cancel</Button>
+              <Button type="submit" loading={run.isPending}>Confirm</Button>
             </DialogFooter>
           </form>
         </DialogContent>
