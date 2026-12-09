@@ -12,7 +12,7 @@ import { getContext } from "./context";
 import { audit, diff } from "./audit";
 import { loanPreview } from "./loan-math";
 import { RULES, checkPassword, hashToken, limitClear, limitHit, limitStatus, newToken, securityReady } from "./security";
-import { notifyBorrower, pushConfigured, vapidPublicKey, saveSubscription, removeSubscription, subscriptionState, type PushPayload } from "./push";
+import { notifyBorrower as pushToDevices, pushConfigured, vapidPublicKey, saveSubscription, removeSubscription, subscriptionState, type PushPayload } from "./push";
 import {
   MONTHS, round2, day0, today, fmtDate, peso, monthsBetween,
   buildSchedule, balanceFrom, remainingFrom, nextBillFrom, statusFrom, statusLabel, owedToday,
@@ -73,6 +73,9 @@ const DEFAULT_CONFIG = {
   PENALTY_RATE: "3", LATE_FEE_DEFAULT: "0", OFFICE_HOURS: "Mon – Sat, 8AM – 5PM",
   SEC_REG_NO: "", // optional: SEC registration / Certificate of Authority number, shown in footers
   SEASONAL_THEME: "on", // "off" stops the sign-in screen from dressing up for holidays
+  NOTIFY_REMINDERS: "on", // "off" stops the scheduled due-date reminders (the Send reminder button still works)
+  NOTIFY_STATEMENTS: "on", // "off" stops the scheduled monthly statements
+  REMINDER_DAYS: "3,2,1,0", // days before the due date a reminder goes out (0 = on the due date)
 };
 
 async function getConfig() {
@@ -88,6 +91,12 @@ async function saveConfig(patch: any) {
     if (!/^[A-Z][A-Z0-9_]{1,60}$/.test(k)) return { success: false, msg: `"${k.slice(0, 40)}" is not a valid setting name.` };
     if (String(patch[k] ?? "").length > 4000) return { success: false, msg: `The value for ${k} is too long.` };
   }
+  if ("REMINDER_DAYS" in patch) {
+    const parts = String(patch.REMINDER_DAYS).split(/[,\s]+/).filter(Boolean);
+    if (!parts.length || parts.length > 6 || parts.some((x) => !/^\d+$/.test(x) || Number(x) > 10)) return { success: false, msg: "Reminder days must be up to 6 whole numbers from 0 to 10, like 3,1,0." };
+    patch = { ...patch, REMINDER_DAYS: Array.from(new Set(parts.map(Number))).sort((a, b) => b - a).join(",") };
+  }
+  for (const k of ["NOTIFY_REMINDERS", "NOTIFY_STATEMENTS"]) if (k in patch && !["on", "off"].includes(String(patch[k]))) return { success: false, msg: `${k} must be on or off.` };
   const rows = Object.keys(patch).map((key) => ({ key, value: String(patch[key] ?? "") }));
   const before = await getConfig().catch(() => ({} as Config));
   const { error } = await db().from("config").upsert(rows, { onConflict: "key" });
@@ -760,6 +769,186 @@ async function getExportList() {
   return { success: true, reports: Object.entries(EXPORTS).map(([key, v]) => ({ key, label: v.label, needsPassword: v.pii, ranged: ["payments", "collections_monthly", "loan_releases", "cash_flow", "cash_entries", "audit_log"].includes(key) })) };
 }
 
+/* ---------------- Phase 4: notification settings, duplicate-proof sending, delivery log, borrower documents ---------------- */
+
+const PREF_KEYS = ["email_reminders", "email_announcements", "push_reminders", "push_statements", "push_payments", "push_updates"] as const;
+type PrefKey = (typeof PREF_KEYS)[number];
+type Prefs = Record<PrefKey, boolean>;
+const ALL_ON: Prefs = { email_reminders: true, email_announcements: true, push_reminders: true, push_statements: true, push_payments: true, push_updates: true };
+/** Which borrower choice controls each kind of phone notification (null = always sent, e.g. the borrower's own test). */
+const PUSH_PREF: Record<string, PrefKey | null> = {
+  reminder: "push_reminders", statement: "push_statements", payment: "push_payments", waiver: "push_payments",
+  new_loan: "push_updates", announcement: "push_updates", profile: "push_updates", test: null,
+};
+const NOTIFY_TABLE_MSG = "Notification settings aren't set up yet. Run notifications-phase4.sql in Supabase.";
+
+/** A borrower's choices. No row, or no table yet, means everything on: nobody silently stops getting messages. */
+async function prefsFor(email: string): Promise<Prefs & { saved: boolean }> {
+  try {
+    const { data, error } = await db().from("notification_prefs").select("*").eq("email", norm(email)).maybeSingle();
+    if (error || !data) return { ...ALL_ON, saved: false };
+    const out = { ...ALL_ON, saved: true };
+    for (const k of PREF_KEYS) if (typeof data[k] === "boolean") out[k] = data[k];
+    return out;
+  } catch (e) { return { ...ALL_ON, saved: false }; }
+}
+
+/** One delivery-log row. Logging never blocks or breaks a send. */
+async function logDelivery(row: { kind: string; channel: "email" | "push"; loanId?: number | null; recipient?: string; status: "sent" | "failed" | "skipped"; detail?: string; dedupeKey?: string | null }) {
+  try {
+    await db().from("notification_log").insert({
+      kind: row.kind, channel: row.channel, loan_id: row.loanId ?? null, recipient: norm(row.recipient || ""), status: row.status,
+      detail: String(row.detail || "").slice(0, 500), dedupe_key: row.dedupeKey ?? null, trigger_by: getContext().actor || "cron",
+    });
+  } catch (e) { /* ignore */ }
+}
+
+/**
+ * Claims a one-time key BEFORE sending, so the same reminder/statement can't go out twice even if two runs happen at once
+ * (the database's unique index lets only one claim through). Returns:
+ *   { ok: true, id }      this run sends; call finishDelivery(id, ...) after
+ *   { ok: false }         already sent, or another run is sending it right now
+ *   { ok: true, id: null } the table isn't there yet: send (the older "once a day" check still applies)
+ * A claim left "pending" for over 30 minutes (the send crashed) is released and taken over.
+ */
+async function claimDelivery(key: string, base: { kind: string; channel: "email" | "push"; loanId?: number | null; recipient?: string }): Promise<{ ok: boolean; id: number | null }> {
+  const row = () => ({ kind: base.kind, channel: base.channel, loan_id: base.loanId ?? null, recipient: norm(base.recipient || ""), dedupe_key: key, status: "pending", detail: "", trigger_by: getContext().actor || "cron" });
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ins = await db().from("notification_log").insert(row()).select("id").single();
+      if (!ins.error && ins.data) return { ok: true, id: ins.data.id };
+      const msg = String((ins.error && ins.error.message) || "");
+      if (!/duplicate|unique|23505/i.test(msg) && (ins.error as any)?.code !== "23505") return { ok: true, id: null };
+      const { data: live } = await db().from("notification_log").select("*").eq("dedupe_key", key).in("status", ["pending", "sent"]);
+      const stale = (live || []).find((r: any) => r.status === "pending" && Date.now() - new Date(r.at).getTime() > 30 * 60000);
+      if (!stale) return { ok: false, id: null };
+      await db().from("notification_log").update({ status: "failed", detail: "The send did not finish (claim released after 30 minutes)." }).eq("id", stale.id).eq("status", "pending");
+    }
+    return { ok: false, id: null };
+  } catch (e) { return { ok: true, id: null }; }
+}
+async function finishDelivery(id: number | null, status: "sent" | "failed" | "skipped", detail: string) {
+  if (!id) return;
+  try { await db().from("notification_log").update({ status, detail: String(detail || "").slice(0, 500) }).eq("id", id); } catch (e) { /* ignore */ }
+}
+
+/** Phone notification that respects the borrower's choices and is written to the delivery log. */
+async function notifyBorrower(email: string, payload: PushPayload) {
+  const pref = PUSH_PREF[payload.kind || ""];
+  if (pref) { const p = await prefsFor(email); if (!p[pref]) return { sent: 0, failed: 0, removed: 0, optedOut: true }; }
+  const r = await pushToDevices(email, payload);
+  if (r.sent || r.failed || r.removed) {
+    const m = /^(?:reminder|statement|new-loan)-(\d+)$/.exec(String(payload.tag || ""));
+    await logDelivery({ kind: payload.kind || "general", channel: "push", loanId: m ? Number(m[1]) : null, recipient: email, status: r.sent ? "sent" : "failed",
+      detail: `${r.sent} device${r.sent === 1 ? "" : "s"} reached${r.failed ? `, ${r.failed} failed` : ""}${r.removed ? `, ${r.removed} expired device${r.removed === 1 ? "" : "s"} removed` : ""}` });
+  }
+  return { ...r, optedOut: false };
+}
+
+/** The reminder schedule: days before the due date (0 = on the day). Default 3,2,1,0 = the behaviour before Phase 4. */
+function reminderDays(cfg: Config): number[] {
+  const raw = String(cfg.REMINDER_DAYS ?? "").trim();
+  const list = raw ? raw.split(/[,\s]+/).map((x) => Number(x)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 10) : [];
+  return list.length ? Array.from(new Set(list)).sort((a, b) => b - a) : [3, 2, 1, 0];
+}
+
+async function getNotificationPrefs(email: string) {
+  try {
+    const { error } = await db().from("notification_prefs").select("email").limit(1);
+    const p = await prefsFor(email);
+    const { saved, ...prefs } = p;
+    return { success: true, ready: !error, saved, prefs };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+async function saveNotificationPrefs(email: string, patch: any) {
+  try {
+    const e = norm(email);
+    if (!e) return { success: false, msg: "Not signed in." };
+    if (!patch || typeof patch !== "object") return { success: false, msg: "Nothing to save." };
+    const before = await prefsFor(e);
+    const next: Prefs = { ...ALL_ON };
+    for (const k of PREF_KEYS) next[k] = typeof patch[k] === "boolean" ? patch[k] : before[k];
+    const { error } = await db().from("notification_prefs").upsert([{ email: e, ...next, updated_at: new Date().toISOString() }], { onConflict: "email" });
+    if (error) return { success: false, msg: /notification_prefs|does not exist|schema cache/i.test(error.message) ? NOTIFY_TABLE_MSG : error.message };
+    const { saved, ...was } = before; void saved;
+    const dd = diff(was, next);
+    if (dd.changed.length) await audit({ action: "notify.prefs", entity: "notification_prefs", entityId: e, old: dd.old, neu: dd.neu });
+    return { success: true, prefs: next };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
+/** The delivery log for the admin, newest first, with counts of borrowers who turned things off. */
+async function getDeliveryLog(f?: { kind?: string; channel?: string; status?: string; q?: string; offset?: number; limit?: number }) {
+  try {
+    f = f || {};
+    const { data, error } = await db().from("notification_log").select("*").order("id", { ascending: false }).limit(3000);
+    if (error) return { success: true, ready: false, total: 0, rows: [], optedOut: null, kinds: [] as string[] };
+    const q = String(f.q || "").trim().toLowerCase();
+    const all = (data || []).filter((r: any) => (!f!.kind || r.kind === f!.kind) && (!f!.channel || r.channel === f!.channel) && (!f!.status || r.status === f!.status)
+      && (!q || String(r.recipient).includes(q) || String(r.detail).toLowerCase().includes(q) || String(r.loan_id || "") === q));
+    const offset = Math.max(0, Number(f.offset) || 0), limit = Math.min(200, Math.max(1, Number(f.limit) || 50));
+    const { data: prefRows } = await db().from("notification_prefs").select("*");
+    const optedOut = Object.fromEntries(PREF_KEYS.map((k) => [k, (prefRows || []).filter((r: any) => r[k] === false).length])) as Record<PrefKey, number>;
+    return {
+      success: true, ready: true, total: all.length, optedOut,
+      kinds: Array.from(new Set((data || []).map((r: any) => String(r.kind)))).sort(),
+      rows: all.slice(offset, offset + limit).map((r: any) => ({ id: r.id, at: r.at, kind: r.kind, channel: r.channel, loanId: r.loan_id, recipient: r.recipient, status: r.status, detail: r.detail, key: r.dedupe_key || "", by: r.trigger_by })),
+    };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/**
+ * A borrower downloads one of their own documents as a PDF: statement of account, loan agreement, or the receipt for one payment.
+ * The loan must belong to the signed-in borrower (the route replaces the email with the session's). Limited to 40 an hour.
+ */
+async function getMyDocument(email: string, loanId: number, kind: string, paymentId?: number) {
+  try {
+    const e = norm(email);
+    if (!e) return { success: false, msg: "Not signed in." };
+    if (!["soa", "agreement", "receipt"].includes(kind)) return { success: false, msg: "Unknown document." };
+    const key = `doc:acct:${e}`;
+    const st = await limitStatus(key);
+    if (st.locked) return { success: false, msg: `Too many downloads. Try again in ${st.minutes} minute${st.minutes === 1 ? "" : "s"}.` };
+    await limitHit(key, { max: 40, windowMin: 60, lockMin: 30 });
+    const loanRow = await loanWithBorrower(Number(loanId));
+    // same answer for "no such loan" and "not yours", so nobody can probe other people's loans
+    if (!loanRow || norm(loanRow.borrowers.email) !== e) return { success: false, msg: "Document not found." };
+    const pdfs = (require("./pdf-documents") as typeof import("./pdf-documents"));
+    const cfg = loanCfg(await getConfig(), loanRow);
+    const banksById = await allBanksById();
+    const bank = loanRow.bank_id ? banksById.get(loanRow.bank_id) : null;
+    const payments = await paymentsForLoan(loanRow.id);
+    const who = loanRow.borrowers.name;
+    let buf: Buffer, filename: string, detail: Record<string, unknown> = { kind };
+    if (kind === "agreement") {
+      buf = await pdfs.renderAgreementPdf(cfg, loanRow, bank);
+      filename = `Loan Agreement - ${loanRow.loan_name}.pdf`;
+    } else if (kind === "soa") {
+      const built = buildSchedule(toEngineLoan(loanRow, banksById), payments, Number(cfg.PENALTY_RATE) || 0);
+      buf = await pdfs.renderSoaPdf(cfg, loanRow, bank, payments, built.schedule);
+      filename = `Statement of Account - ${loanRow.loan_name} - ${fmtDate(today(), "yyyy-MM-dd")}.pdf`;
+    } else {
+      const i = payments.findIndex((p: any) => p.id === Number(paymentId));
+      if (i < 0) return { success: false, msg: "Document not found." };
+      const p: any = payments[i];
+      if (isWaiver(p)) return { success: false, msg: "A fee waiver is not a payment, so it has no receipt." };
+      const fig = liveLoanFigures(toEngineLoan(loanRow, banksById), payments, Number(cfg.PENALTY_RATE) || 0);
+      const a = fig.money.applied.find((x) => x.index === i);
+      buf = await pdfs.renderReceiptPdf(cfg, loanRow, {
+        receiptNo: p.receiptNo || "", amount: p.amount, month: p.month || "", date: p.date ? fmtDate(p.date, "MM/dd/yyyy") : "", method: p.method || "",
+        toCharges: a ? round2(a.toCharges) : 0, toInstalments: a ? round2(a.toInstalments) : p.amount, extra: a ? round2(a.extra || 0) : 0,
+        balance: round2(fig.balance), paidToDate: round2(fig.paid),
+      });
+      filename = `Receipt ${p.receiptNo || p.id} - ${loanRow.loan_name}.pdf`;
+      detail = { kind, receipt_no: p.receiptNo || "", payment_id: p.id };
+    }
+    await audit({ action: "document.download", entity: "loan", entityId: loanRow.id, loanId: loanRow.id, neu: detail });
+    void who;
+    return { success: true, filename: filename.replace(/[^\p{L}\p{N} ._()-]/gu, "").slice(0, 120), pdfBase64: Buffer.from(buf).toString("base64") };
+  } catch (err) { return { success: false, msg: err.message }; }
+}
+
 /** The audit trail, newest first. Admin only. Filters: action, entity, loanId, free-text q. */
 async function getAuditLog(f?: { action?: string; entity?: string; loanId?: number; q?: string; offset?: number; limit?: number }) {
   try {
@@ -789,6 +978,8 @@ async function getSecurityStatus() {
   const payStatus = await probe("payments", "status");
   const cashTable = await probe("cash_entries", "id");
   const receivedBy = await probe("payments", "received_by");
+  const notifyPrefs = await probe("notification_prefs", "email");
+  const notifyLog = await probe("notification_log", "id");
   const missing: string[] = [];
   if (!rateLimits) missing.push("rate_limits");
   if (!resets) missing.push("password_resets");
@@ -797,6 +988,7 @@ async function getSecurityStatus() {
   if (!payStatus) missing.push("payments.status (run integrity-phase2.sql)");
   if (!cashTable) missing.push("cash_entries (run cashflow-phase3.sql)");
   if (!receivedBy) missing.push("payments.received_by (run cashflow-phase3.sql)");
+  if (!notifyPrefs || !notifyLog) missing.push("notification_prefs / notification_log (run notifications-phase4.sql)");
   return {
     success: true, ok: missing.length === 0, missing,
     enforced: process.env.REQUIRE_SECURITY_MIGRATION === "1",
@@ -1562,6 +1754,8 @@ async function recordPayment(rowIndex: number, paymentMonth: string, paymentAmou
       });
       if (!res.success) { receiptSent = false; mailMsg = res.msg || ""; }
       await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "receipt", subject: mail.subject, result: res, html: mail.html });
+      await logDelivery({ kind: waiver ? "waiver" : "receipt", channel: "email", loanId: rowIndex, recipient: loanRow.borrowers.email, status: res.success ? "sent" : "failed",
+        detail: res.success ? `${waiver ? "Waiver notice" : "Receipt"} ${receipt} emailed` : (res.msg || "send failed"), dedupeKey: inserted && inserted.id ? `receipt:${inserted.id}` : null });
     } catch (mailErr) { receiptSent = false; mailMsg = mailErr.message; }
 
     const wv = waiver ? waivedFor(fig, payments, receipt, paymentAmount) : null;
@@ -2178,13 +2372,19 @@ async function sendDueDateReminder(rowIndex: number) {
       remaining: remainingFrom(built.schedule), hasCarry: !!next?.hasCarry, carryAmount: next?.carryAmount || 0,
       lateFee: Number(loanRow.late_fee) || 0, overdueSeparate: next?.overdueSeparate || 0, mergesOn: next?.mergesOn || "",
     });
-    const res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME });
-    await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "reminder", subject: html.subject, result: res, html: html.html });
-    await notifyBorrower(loanRow.borrowers.email, {
+    // the borrower can turn reminder emails off in their portal; the phone notification follows its own switch
+    const prefs = await prefsFor(loanRow.borrowers.email);
+    let res: { success: boolean; msg?: string; id?: string } | null = null;
+    if (prefs.email_reminders) {
+      res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME });
+      await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "reminder", subject: html.subject, result: res, html: html.html });
+    }
+    const pushed = await notifyBorrower(loanRow.borrowers.email, {
       kind: "reminder", tag: `reminder-${rowIndex}`,
       title: days < 0 ? "Payment overdue" : days === 0 ? "Payment due today" : days === 1 ? "Payment due tomorrow" : `Payment due in ${days} days`,
       body: `${loanRow.loan_name}: ${peso(amount)} ${days < 0 ? "was due" : "due"} ${dueStr}.`,
     });
+    if (!res) return pushed.sent ? `\u2705 ${loanRow.borrowers.name} turned off reminder emails \u2014 phone notification sent.` : `\u2705 ${loanRow.borrowers.name} turned off reminder emails \u2014 reminder skipped.`;
     return res.success ? `\u2705 Reminder sent to ${loanRow.borrowers.name}` : `\u274C ${res.msg}`;
   } catch (e) { return `\u274C ${e.message}`; }
 }
@@ -2218,7 +2418,7 @@ const AUDIENCE_KINDS = ["active", "overdue", "everyone"];
  * announcement with this exact subject is skipped (unless resendAll). Paces itself for Resend's
  * ~2 requests/second and stops before the serverless time limit, reporting how many are left.
  */
-async function broadcast({ audience, build, resendAll, push }: { audience: any[]; build: (e: any) => { subject: string; html: string }; resendAll?: boolean; push?: (e: any) => PushPayload }) {
+async function broadcast({ audience, build, resendAll, push, optOut }: { audience: any[]; build: (e: any) => { subject: string; html: string }; resendAll?: boolean; push?: (e: any) => PushPayload; optOut?: PrefKey }) {
   const { sendMail } = (require("./mailer") as typeof import("./mailer"));
   const cfg = await getConfig();
   const subject = build(audience[0]).subject;
@@ -2229,10 +2429,11 @@ async function broadcast({ audience, build, resendAll, push }: { audience: any[]
   }
   const delay = Number(process.env.NOTICE_SEND_DELAY_MS ?? 550);
   const started = Date.now();
-  let sent = 0, skipped = 0, left = 0;
+  let sent = 0, skipped = 0, left = 0, optedOut = 0;
   const failures = [];
   for (const e of audience) {
     if (done.has(norm(e.email))) { skipped++; continue; }
+    if (optOut && !(await prefsFor(e.email))[optOut]) { optedOut++; continue; }
     if (Date.now() - started > 45000) { left++; continue; }
     if (sent + failures.length > 0 && delay > 0) await new Promise((r) => setTimeout(r, delay));
     const mail = build(e);
@@ -2241,7 +2442,7 @@ async function broadcast({ audience, build, resendAll, push }: { audience: any[]
     if (push) await notifyBorrower(e.email, push(e));
     if (res.success) sent++; else failures.push({ name: e.name, msg: res.msg });
   }
-  return { total: audience.length, sent, skipped, failed: failures.length, remaining: left, failures };
+  return { total: audience.length, sent, skipped, optedOut, failed: failures.length, remaining: left, failures };
 }
 
 /** One test email to a single address; logged, but never touches borrowers or loans. */
@@ -2302,7 +2503,7 @@ async function sendAnnouncement(d: any) {
     if (!audience.length) return { success: false, msg: "Nobody matches that audience right now." };
     const flat = p.message!.replace(/\s+/g, " ").trim();
     const push = () => ({ kind: "announcement" as const, tag: "announcement", title: p.subject!, body: flat.length > 160 ? flat.slice(0, 157) + "\u2026" : flat });
-    return { success: true, ...(await broadcast({ audience, build, resendAll: p.resendAll, push })) };
+    return { success: true, ...(await broadcast({ audience, build, resendAll: p.resendAll, push, optOut: "email_announcements" })) };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
@@ -2444,20 +2645,39 @@ async function loanIdsEmailedToday(type: string) {
   } catch (e) { return new Set(); }
 }
 
+/** How a send function's message maps to the delivery log. */
+const outcome = (msg: string): "sent" | "failed" | "skipped" => (/^\u274C/.test(msg) ? "failed" : /skipped/i.test(msg) ? "skipped" : "sent");
+
 async function runDueReminders(opts: any) {
-  const done = opts && opts.skipAlreadySentToday ? await loanIdsEmailedToday("reminder") : new Set();
+  const cfg = await getConfig();
+  if (String(cfg.NOTIFY_REMINDERS) === "off") return [{ loan: null, result: "Scheduled reminders are switched off in Settings \u2192 Notifications." }];
+  const days = reminderDays(cfg);
+  const dedupe = !!(opts && opts.skipAlreadySentToday);
+  const done = dedupe ? await loanIdsEmailedToday("reminder") : new Set();
   const results = [];
   for (const { row, fig } of await allLoansLive()) {
     if (fig.balance <= 0 || !fig.next) continue;
-    const days = Math.ceil((day0(new Date(fig.next.dueDateObj)).getTime() - today().getTime()) / 86400000);
-    if (days < 0 || days > 3) continue;
-    if (done.has(row.id)) { results.push({ loan: row.id, result: "Skipped \u2014 already reminded today." }); continue; }
-    results.push({ loan: row.id, result: await sendDueDateReminder(row.id) });
+    const left = Math.ceil((day0(new Date(fig.next.dueDateObj)).getTime() - today().getTime()) / 86400000);
+    if (!days.includes(left)) continue;
+    // one reminder per loan, per due date, per "days before": never twice, even if the job runs twice at the same moment
+    const key = `reminder:${row.id}:${fmtDate(day0(new Date(fig.next.dueDateObj)), "yyyy-MM-dd")}:${left}`;
+    let claim: { ok: boolean; id: number | null } = { ok: true, id: null };
+    if (dedupe) {
+      claim = await claimDelivery(key, { kind: "reminder", channel: "email", loanId: row.id, recipient: row.borrowers.email });
+      if (!claim.ok) { results.push({ loan: row.id, result: "Skipped \u2014 this reminder was already sent." }); continue; }
+      if (claim.id === null && done.has(row.id)) { results.push({ loan: row.id, result: "Skipped \u2014 already reminded today." }); continue; }
+    }
+    const msg = await sendDueDateReminder(row.id);
+    await finishDelivery(claim.id, outcome(msg), msg);
+    results.push({ loan: row.id, result: msg });
   }
   return results;
 }
 async function runMonthlyStatements(opts: any) {
-  const done = opts && opts.skipAlreadySentToday ? await loanIdsEmailedToday("statement") : new Set();
+  const cfg = await getConfig();
+  if (String(cfg.NOTIFY_STATEMENTS) === "off") return [{ loan: null, result: "Scheduled statements are switched off in Settings \u2192 Notifications." }];
+  const dedupe = !!(opts && opts.skipAlreadySentToday);
+  const done = dedupe ? await loanIdsEmailedToday("statement") : new Set();
   const { data: banks } = await db().from("banks").select("id, statement_day");
   const dayByBank = new Map((banks || []).map((b: any) => [b.id, b.statement_day]));
   const todayDay = today().getDate();
@@ -2465,8 +2685,16 @@ async function runMonthlyStatements(opts: any) {
   for (const { row, fig } of await allLoansLive()) {
     if (fig.balance <= 0 || !row.bank_id) continue;
     if (dayByBank.get(row.bank_id) !== todayDay) continue;
-    if (done.has(row.id)) { results.push({ loan: row.id, result: "Skipped \u2014 statement already sent today." }); continue; }
-    results.push({ loan: row.id, result: await sendMonthlyStatement(row.id) });
+    const key = `statement:${row.id}:${fmtDate(today(), "yyyy-MM")}`;   // one statement per loan per month
+    let claim: { ok: boolean; id: number | null } = { ok: true, id: null };
+    if (dedupe) {
+      claim = await claimDelivery(key, { kind: "statement", channel: "email", loanId: row.id, recipient: row.borrowers.email });
+      if (!claim.ok) { results.push({ loan: row.id, result: "Skipped \u2014 this month's statement was already sent." }); continue; }
+      if (claim.id === null && done.has(row.id)) { results.push({ loan: row.id, result: "Skipped \u2014 statement already sent today." }); continue; }
+    }
+    const msg = await sendMonthlyStatement(row.id);
+    await finishDelivery(claim.id, outcome(msg), msg);
+    results.push({ loan: row.id, result: msg });
   }
   return results;
 }
@@ -2488,6 +2716,7 @@ export {
   getProfileRequests, submitProfileRequest, cancelProfileRequest, listProfileRequests, countProfileRequests, decideProfileRequest,
   reversePayment, getAuditLog,
   getCollectionsDashboard, getCashFlow, addCashEntry, updateCashEntry, voidCashEntry, exportReport, getExportList,
+  getNotificationPrefs, saveNotificationPrefs, getDeliveryLog, getMyDocument,
   getLateFeeNoticeInfo, previewLateFeeNotice, sendLateFeeNotice,
   getAnnouncementAudience, previewAnnouncement, sendAnnouncement,
 };

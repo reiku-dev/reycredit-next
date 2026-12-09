@@ -397,6 +397,43 @@ try:
         shot(page, "25-profile-pending")
         ctx.close()
 
+        # ---- Phase 4: borrower documents and notification choices ----
+        ctx, page = session(token("BORROWER", "liza@example.com"), 390, 860)
+        page.goto(base + "/portal"); page.wait_for_selector("[data-testid=loan-documents]", timeout=15000)
+        with page.expect_download() as dl:
+            page.locator("[data-testid=loan-documents] button:has-text('Statement (PDF)')").first.click()
+        check("a borrower downloads their statement as a PDF file", dl.value.suggested_filename.startswith("Statement of Account") and open(dl.value.path(), "rb").read(5) == b"%PDF-", dl.value.suggested_filename)
+        with page.expect_download() as dl:
+            page.locator("[data-testid=loan-documents] button:has-text('Loan agreement')").first.click()
+        check("...and the loan agreement", dl.value.suggested_filename.startswith("Loan Agreement"))
+        rb = page.locator("button[aria-label^='Download receipt']")
+        if rb.count():
+            with page.expect_download() as dl:
+                rb.first.click()
+            check("each payment has a receipt to download", dl.value.suggested_filename.startswith("Receipt"), dl.value.suggested_filename)
+        else:
+            check("each payment has a receipt to download (no payments on this loan)", True)
+        page.click("[data-testid=nav-profile]"); page.wait_for_selector("text=Choose what we send you")
+        check("Profile has notification choices, all on at first", page.get_attribute("[data-testid=np-email_reminders]", "data-state") == "checked")
+        page.click("[data-testid=np-email_reminders]"); page.wait_for_selector("text=Saved")
+        page.wait_for_function("document.querySelector('[data-testid=np-email_reminders]').getAttribute('data-state') === 'unchecked'")
+        check("turning reminder emails off is saved for her", mock_rpc("getNotificationPrefs", "liza@example.com")["prefs"]["email_reminders"] is False)
+        shot(page, "26-portal-notifications")
+        ctx.close()
+
+        ctx, page = session(admin_cookie, 1366, 860)
+        page.goto(base + "/admin/settings"); page.wait_for_selector("text=Company name", timeout=15000)
+        page.click("button[role=tab]:has-text('Notifications')"); page.wait_for_selector("text=Scheduled messages")
+        page.fill("#ns-days", "9,x"); page.click("button:has-text('Save days')"); page.wait_for_selector("text=Couldn't save")
+        check("bad reminder days are refused in Settings", True)
+        page.fill("#ns-days", "1,3"); page.click("button:has-text('Save days')"); page.wait_for_selector("text=Saved")
+        check("reminder days are saved, cleaned and sorted", mock_rpc("getConfig")["REMINDER_DAYS"] == "3,1")
+        page.goto(base + "/admin/emails"); page.wait_for_selector("text=Email log")
+        page.click("button[role=tab]:has-text('Delivery log')"); page.wait_for_selector("[data-testid=opted-out]")
+        check("the delivery log counts borrowers who turned things off", "1 reminder emails" in page.inner_text("[data-testid=opted-out]"), page.inner_text("[data-testid=opted-out]"))
+        shot(page, "27-delivery-log")
+        ctx.close()
+
         # the lender sees it, with a before -> after diff and a badge
         ctx, page = session(admin_cookie, 1366, 860)
         page.goto(base + "/admin/requests"); page.wait_for_selector("[data-testid=request-approve]")

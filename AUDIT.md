@@ -130,7 +130,7 @@ Rollback: redeploy the previous Vercel deployment. The SQL is additive, so the o
 
 - **Phase 2 — financial integrity:** DONE (§10).
 - **Phase 3 — collections, cash flow, reports:** DONE (§11). Original plan: AR-aging buckets (0-30/31-60/61-90/90+), expected vs actual, due today/week, per-collector; capital/releases/expenses ledger (principal repayment never counted as income); admin-only CSV/Excel exports (audit-logged).
-- **Phase 4 — borrower portal & notifications:** receipts, downloadable statements, notification settings + delivery log + duplicate prevention.
+- **Phase 4 — borrower portal & notifications:** DONE (§12). Original plan: receipts, downloadable statements, notification settings + delivery log + duplicate prevention.
 - **Phase 5 — reconciliation & credit analytics:** manual-verification payment matching (never auto-confirm from a screenshot), explained risk indicators, no auto approve/reject.
 - **Phase 6 — domain, performance, backup docs:** canonical `https://reycredits.com` metadata / canonical / Open Graph, www consistency, Vercel URL kept as fallback, query efficiency, backup & restore runbook, final regression.
 
@@ -182,3 +182,26 @@ Limits (honest):
 
 Tests actually run: `npx tsc --noEmit` clean; `npm test` 652 PASS / 0 FAIL (27 files, new `cashflow.test.js` 78 checks); `next build` OK; browser test 114 PASS / 0 FAIL (dashboard, add/void entry with wrong then right password, both export types).
 Manual: run `cashflow-phase3.sql` in Supabase (the app works without it; the banner tells you what is missing, and adding entries says to run it).
+
+## 12. Phase 4 details: borrower documents, notification settings, duplicate-proof sending, delivery log
+
+New: `notifications-phase4.sql`, `features/portal/documents.tsx`, `features/admin/notifications-admin.tsx`, `tests/notifications.test.js`.
+Changed: `lib/functions.ts` (`getMyDocument`, `getNotificationPrefs`, `saveNotificationPrefs`, `getDeliveryLog`; reminders/statements claim a one-time key; reminder emails and announcements respect borrower choices; every phone notification goes through the borrower's choices and the delivery log; receipt emails logged; new settings `NOTIFY_REMINDERS`, `NOTIFY_STATEMENTS`, `REMINDER_DAYS` with validation), `lib/pdf-documents.ts` (payment receipt PDF), `app/api/rpc/route.ts` (3 borrower functions), portal (`features/portal/portal.tsx`), Settings → Notifications tab, Email log → Delivery log tab, announcements result, test harness, `run-in-supabase.sql`.
+`lib/engine.ts` unchanged.
+
+Database (additive only): tables `notification_prefs` and `notification_log` (RLS on) and a partial unique index `notification_log_dedupe`.
+
+Behaviour:
+- **Borrower portal:** each loan has *Statement (PDF)* and *Loan agreement (PDF)*; each payment has a receipt download. The server checks the loan belongs to the signed-in borrower (another borrower's loan and a non-existent loan give the same "Document not found"), refuses receipts for waivers and reversed payments, limits downloads to 40/hour, and writes `document.download` to the audit log.
+- **Borrower choices (Profile → Notifications):** reminder emails, announcement emails, and four kinds of phone notifications. No saved choice = everything on (same as before). Statements, receipts, loan documents and late-fee notices are always emailed because they are records of the account. If the admin presses *Send reminder* for a borrower who turned reminder emails off, the email is still not sent and the result says so.
+- **Duplicate prevention:** each scheduled reminder has a key (loan + due date + days-before) and each statement a key (loan + month). The job claims the key in the database *before* sending; the unique index lets only one claim through, so the Run button, a retry, or two runs at the same moment cannot send twice (tested with two simultaneous runs). A claim stuck for 30 minutes (crashed send) is released. `&force=1` still sends deliberately. Before the SQL is run, the older "once a day" check still applies.
+- **Admin:** Settings → Notifications switches scheduled reminders/statements on or off and sets the reminder days (default 3,2,1,0 = unchanged). Email log → Delivery log shows every scheduled email and phone notification with sent / failed / skipped and why, plus how many borrowers turned each thing off.
+
+Limits (honest):
+- The receipt PDF is a computer-generated acknowledgement of payment. Whether you must also issue a BIR-registered official receipt is a question for your accountant / lawyer; this does not replace one.
+- Opt-outs for reminders/announcements: confirm with your lawyer which messages a borrower may refuse under your loan agreement and the Data Privacy Act; the always-sent list above is a sensible default, not legal advice.
+- Phone notifications that reach no device are not logged (to keep the log readable); email results are also in the Emails tab.
+- The receipt shows the balance as of the day it is downloaded, not the balance right after that payment.
+
+Tests actually run: `npx tsc --noEmit` clean; `npm test` 704 PASS / 0 FAIL (28 files, new `notifications.test.js` 52 checks, real PDF rendering for statement, agreement and receipt); `next build` OK; browser test 122 PASS / 0 FAIL (portal downloads, notification switch, Settings reminder days, Delivery log).
+Manual: run `notifications-phase4.sql` in Supabase. The app works without it (everything on, delivery log says "not set up").

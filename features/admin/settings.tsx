@@ -3,7 +3,7 @@ import * as React from "react";
 import { useForm } from "react-hook-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Building2, Landmark, Megaphone, Pencil, Plus, ShieldCheck, Trash2, Wrench } from "lucide-react";
+import { Bell, Building2, Landmark, Megaphone, Pencil, Plus, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -20,6 +20,7 @@ import { money } from "@/lib/client/format";
 import { keys, useBanks, useConfig, useUsers } from "@/lib/client/queries";
 import { rpc, rpcRead } from "@/lib/client/rpc";
 import { Announcements } from "./announcements";
+import { NotificationSettings } from "./notifications-admin";
 
 export function Settings() {
   return (
@@ -30,12 +31,14 @@ export function Settings() {
           <TabsTrigger value="company"><Building2 className="mr-1.5 size-3.5" />Company</TabsTrigger>
           <TabsTrigger value="banks"><Landmark className="mr-1.5 size-3.5" />Banks</TabsTrigger>
           <TabsTrigger value="people"><ShieldCheck className="mr-1.5 size-3.5" />Sign-ins</TabsTrigger>
+          <TabsTrigger value="notify"><Bell className="mr-1.5 size-3.5" />Notifications</TabsTrigger>
           <TabsTrigger value="announce"><Megaphone className="mr-1.5 size-3.5" />Announcements</TabsTrigger>
           <TabsTrigger value="maintenance"><Wrench className="mr-1.5 size-3.5" />Data checks</TabsTrigger>
         </TabsList>
         <TabsContent value="company"><CompanyTab /></TabsContent>
         <TabsContent value="banks"><BanksTab /></TabsContent>
         <TabsContent value="people"><PeopleTab /></TabsContent>
+        <TabsContent value="notify"><NotificationSettings /></TabsContent>
         <TabsContent value="announce"><Announcements /></TabsContent>
         <TabsContent value="maintenance"><MaintenanceTab /></TabsContent>
       </Tabs>

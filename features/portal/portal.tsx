@@ -17,6 +17,7 @@ import { useHolidaySeason } from "@/lib/client/use-season";
 import { LOOKS, type SeasonId } from "@/lib/season";
 import { SiteFooter } from "@/components/app/site-footer";
 import { ProfileSection, useProfileRequests } from "@/features/portal/profile";
+import { LoanDocuments, NotificationSettingsCard, ReceiptButton } from "@/features/portal/documents";
 import { Avatar, CardSkeleton, CopyButton, EmptyState, ErrorState, Field, KeyValue, Money, SectionCard, StatusBadge, ThemeToggle, Tile } from "@/components/app/primitives";
 import { useSession, useSignOut } from "@/components/app/session";
 import { Alert } from "@/components/ui/alert";
@@ -137,7 +138,7 @@ export function Portal() {
         ) : null}
         {tab === "how-to-pay" ? <HowToPay /> : null}
         {tab === "help" ? <Support /> : null}
-        {tab === "profile" ? <ProfileSection email={session.email} /> : null}
+        {tab === "profile" ? <><ProfileSection email={session.email} /><NotificationSettingsCard /></> : null}
 
         <SiteFooter className="pb-4 text-center text-muted-foreground" />
       </main>
@@ -258,6 +259,8 @@ function LoanCard({ loan, email }: { loan: LoanDetail; email: string }) {
         </div>
       ) : null}
 
+      <LoanDocuments loanId={loan.rowIndex} />
+
       <Tabs defaultValue="history" className="mt-5">
         <TabsList>
           <TabsTrigger value="history">Payments ({loan.history.length})</TabsTrigger>
@@ -304,6 +307,7 @@ function History({ loan }: { loan: LoanDetail }) {
             <TableHead>For</TableHead>
             <TableHead>Reference</TableHead>
             <TableHead className="text-right">Amount</TableHead>
+            <TableHead className="w-10"><span className="sr-only">Receipt</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -313,6 +317,7 @@ function History({ loan }: { loan: LoanDetail }) {
               <TableCell className="whitespace-nowrap text-muted-foreground">{h.month}</TableCell>
               <TableCell className="max-w-[10rem] truncate text-muted-foreground">{h.waiver ? <Badge variant="warning">Fee waived</Badge> : h.receiptNo}</TableCell>
               <TableCell className="num text-right font-medium">{h.waiver ? <span className="text-warning">−{money(h.amount)}</span> : money(h.amount)}</TableCell>
+              <TableCell className="py-1 text-right">{!h.waiver && h.id ? <ReceiptButton loanId={loan.rowIndex} paymentId={h.id as number} receiptNo={h.receiptNo || ""} /> : null}</TableCell>
             </TableRow>
           ))}
         </TableBody>

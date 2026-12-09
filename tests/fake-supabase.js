@@ -66,8 +66,11 @@ function makeFakeDb(tables) {
       },
       single() {
         if (mode === "insert") {
+          // the partial unique index on notification_log(dedupe_key) where status in (pending, sent)
+          if (name === "notification_log" && payload.dedupe_key && rows.some((r) => r.dedupe_key === payload.dedupe_key && (r.status === "pending" || r.status === "sent")))
+            return Promise.resolve({ data: null, error: { code: "23505", message: 'duplicate key value violates unique constraint "notification_log_dedupe"' } });
           const id = (rows.reduce((m, r) => Math.max(m, r.id || 0), 0)) + 1;
-          const row = { id, ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "cash_entries" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...payload };
+          const row = { id, ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "cash_entries" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "notification_log" ? { at: new Date().toISOString() } : {}), ...payload };
           rows.push(row);
           return Promise.resolve({ data: hydrate(row), error: null });
         }
@@ -80,7 +83,7 @@ function makeFakeDb(tables) {
           const items = Array.isArray(payload) ? payload : [payload];
           const inserted = items.map((p) => {
             const id = (rows.reduce((m, r) => Math.max(m, r.id || 0), 0)) + 1;
-            const row = { id, ...(name === "email_log" ? { created_at: new Date().toISOString() } : {}), ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "cash_entries" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "profile_requests" ? { created_at: new Date(Date.now() + id).toISOString() } : {}), ...p };
+            const row = { id, ...(name === "email_log" ? { created_at: new Date().toISOString() } : {}), ...(name === "payments" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "audit_log" ? { at: new Date().toISOString() } : {}), ...(name === "cash_entries" ? { created_at: new Date().toISOString(), status: "active" } : {}), ...(name === "notification_log" ? { at: new Date().toISOString() } : {}), ...(name === "profile_requests" ? { created_at: new Date(Date.now() + id).toISOString() } : {}), ...p };
             rows.push(row);
             return row;
           });
@@ -98,7 +101,7 @@ function makeFakeDb(tables) {
         }
         if (mode === "upsert") {
           for (const p of payload) {
-            const existing = rows.find(r => r.key === p.key || r.email === p.email);
+            const existing = rows.find(r => (p.key !== undefined ? r.key === p.key : r.email === p.email));
             if (existing) Object.assign(existing, p);
             else rows.push({ id: rows.length + 1, ...p });
           }

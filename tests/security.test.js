@@ -15,7 +15,7 @@ const advance = (min) => { clock += min * 60000; };
 const tables = {
   borrowers: [{ id: 1, name: "Old Borrower", email: "old@x.com", contact: "", address: "", valid_id: "", cc_email: "" },
               { id: 2, name: "Good Borrower", email: "good@x.com", contact: "", address: "", valid_id: "", cc_email: "" }],
-  loans: [], payments: [], email_log: [], rate_limits: [], password_resets: [], audit_log: [], cash_entries: [],
+  loans: [], payments: [], email_log: [], rate_limits: [], password_resets: [], audit_log: [], cash_entries: [], notification_prefs: [], notification_log: [],
   banks: [{ id: 1, name: "BPI Blue Rewards", statement_day: 25, due_day: 8, due_month: "Next Month" }],
   users: [
     { id: 1, email: "old@x.com", password_hash: bcrypt.hashSync("1234", 4), role: "BORROWER", session_version: 0, active: true },

@@ -59,7 +59,7 @@ const tables = {
     { id: 2, email: "maria@example.com", password_hash: bcrypt.hashSync("4821", 10), role: "BORROWER" },
     { id: 3, email: "liza@example.com", password_hash: bcrypt.hashSync("5937", 10), role: "BORROWER" },
   ],
-  email_log: [], login_attempts: [], rate_limits: [], password_resets: [], audit_log: [], cash_entries: [], push_subscriptions: [], profile_requests: [],
+  email_log: [], login_attempts: [], rate_limits: [], password_resets: [], audit_log: [], cash_entries: [], notification_prefs: [], notification_log: [], push_subscriptions: [], profile_requests: [],
   config: [
     { key: "COMPANY_NAME", value: "Rey Credit" }, { key: "PENALTY_RATE", value: "3" }, { key: "SUPPORT_EMAIL", value: "support@reycredit.test" },
     { key: "SUPPORT_PHONE", value: "0917 123 4567" }, { key: "COMPANY_ADDR", value: "Rizal, Philippines" }, { key: "LENDER_NAME", value: "Rey F. Pedrabuena" },
@@ -74,7 +74,7 @@ Module._load = function (request, parent, isMain) {
   if (request === "./supabase" || request.endsWith("/supabase")) return { db: () => fakeDb };
   if (request === "./mailer" || request.endsWith("/mailer")) return { sendMail: async () => ({ success: true, id: "test" }) };
   if (request === "next/headers") return { cookies: () => ({ set() {}, get() { return undefined; } }) };
-  if (request === "./pdf-documents" || request.endsWith("/pdf-documents")) return { renderAgreementPdf: async () => Buffer.from("pdf"), renderSoaPdf: async () => Buffer.from("pdf") };
+  if (request === "./pdf-documents" || request.endsWith("/pdf-documents")) return { renderAgreementPdf: async () => Buffer.from("%PDF-1.4 agreement"), renderSoaPdf: async () => Buffer.from("%PDF-1.4 soa"), renderReceiptPdf: async () => Buffer.from("%PDF-1.4 receipt") };
   return origLoad.apply(this, arguments);
 };
 

@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { EmptyState, ErrorState, PageHeader, SectionCard } from "@/components/app/primitives";
+import { EmptyState, ErrorState, SectionCard } from "@/components/app/primitives";
 import { useEmailLog } from "@/lib/client/queries";
 import { rpcRead } from "@/lib/client/rpc";
 
@@ -34,7 +34,6 @@ export function EmailLog() {
 
   return (
     <>
-      <PageHeader title="Email log" description="Every email the system has sent, newest first. Open one to see exactly what the borrower received." />
       <SectionCard flush>
         <div className="flex flex-col gap-3 border-b p-4 sm:flex-row">
           <div className="relative flex-1">

@@ -72,9 +72,9 @@ function GeneralAnnouncement() {
     onError: (e: Error) => toast.error("Test not sent", { description: e.message }),
   });
   const send = useMutation({
-    mutationFn: async () => rpcRead("sendAnnouncement", payload) as Promise<{ sent?: number; skipped?: number; failed?: number; remaining?: number }>,
+    mutationFn: async () => rpcRead("sendAnnouncement", payload) as Promise<{ sent?: number; skipped?: number; optedOut?: number; failed?: number; remaining?: number }>,
     onSuccess: (r) => {
-      toast.success("Announcement sent", { description: `${r.sent ?? 0} sent${r.skipped ? `, ${r.skipped} already had it` : ""}${r.failed ? `, ${r.failed} failed` : ""}${r.remaining ? `. ${r.remaining} left: send again to continue.` : "."}` });
+      toast.success("Announcement sent", { description: `${r.sent ?? 0} sent${r.skipped ? `, ${r.skipped} already had it` : ""}${r.optedOut ? `, ${r.optedOut} turned announcements off` : ""}${r.failed ? `, ${r.failed} failed` : ""}${r.remaining ? `. ${r.remaining} left: send again to continue.` : "."}` });
       setConfirm(false);
     },
     onError: (e: Error) => { toast.error("Couldn't send", { description: e.message }); setConfirm(false); },

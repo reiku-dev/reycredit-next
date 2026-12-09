@@ -385,4 +385,46 @@ async function renderAgreementPdf(cfg: Config, loanRow: LoanWithBorrower, bank: 
   return renderToBuffer(await buildAgreementPdf(cfg, loanRow, bank));
 }
 
-export { renderSoaPdf, renderAgreementPdf };
+/* ---------------- Payment receipt (acknowledgement) ---------------- */
+interface ReceiptInfo {
+  receiptNo: string; amount: number; month: string; date: string; method: string;
+  toCharges: number; toInstalments: number; extra: number; balance: number; paidToDate: number;
+}
+async function buildReceiptPdf(cfg: Config, loanRow: LoanWithBorrower, r: ReceiptInfo) {
+  const { Document, Page, Text, View, S, headerBlock, footerBlock, tile, kv } = await pdfKit();
+  const dateStr = fmtDate(new Date(), "MMMM dd, yyyy");
+  return e(Document, null,
+    e(Page, { size: "LETTER", style: S.page },
+      headerBlock(cfg, "Payment Receipt", r.receiptNo || "\u2014", `Paid ${r.date || "\u2014"}`),
+      e(View, { style: S.who },
+        e(Text, { style: S.whoName }, loanRow.borrowers.name),
+        e(Text, { style: S.whoSub }, `${loanRow.borrowers.email} \u00B7 ${loanRow.loan_name}`)
+      ),
+      e(View, { style: S.tileRow },
+        tile("Amount received", peso(r.amount), OK),
+        tile("For", r.month || "\u2014"),
+        tile("Method", r.method || "\u2014")
+      ),
+      e(View, { style: [S.card, { flexGrow: 0, flexShrink: 0, flexBasis: "auto" }] },
+        e(Text, { style: S.sec }, "How this payment was applied"),
+        ...(r.toCharges > 0 ? [kv("Penalties and late fees", peso(r.toCharges), WARN)] : []),
+        kv("Monthly instalments", peso(r.toInstalments)),
+        ...(r.extra > 0 ? [kv("Advance (held for future bills)", peso(r.extra))] : []),
+        kv("Total", peso(r.amount))
+      ),
+      e(View, { style: [S.card, { flexGrow: 0, flexShrink: 0, flexBasis: "auto", marginTop: 10 }] },
+        e(Text, { style: S.sec }, `Your loan as of ${dateStr}`),
+        kv("Paid to date", peso(r.paidToDate), OK),
+        kv("Remaining balance", peso(r.balance), r.balance > 0 ? BAD : OK)
+      ),
+      e(Text, { style: { fontSize: 7, color: MUTED, marginTop: 12 } }, "Keep this receipt with your payment reference. The balance shown is as of the date this copy was generated and includes any later payments and charges."),
+      footerBlock(cfg, dateStr, "Computer-generated acknowledgement of payment")
+    )
+  );
+}
+async function renderReceiptPdf(cfg: Config, loanRow: LoanWithBorrower, r: ReceiptInfo) {
+  const { renderToBuffer } = await pdfKit();
+  return renderToBuffer(await buildReceiptPdf(cfg, loanRow, r));
+}
+
+export { renderSoaPdf, renderAgreementPdf, renderReceiptPdf };

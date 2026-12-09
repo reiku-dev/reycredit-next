@@ -152,3 +152,5 @@ Run `security-phase1.sql` in Supabase **before** deploying this version. Details
 Run `integrity-phase2.sql` (after `security-phase1.sql`) before deploying Phase 2: it adds the append-only audit log and payment reversal. See `AUDIT.md` §10.
 
 Run `cashflow-phase3.sql` (after the other two) for Cash flow and "who collected". Until then the dashboard and exports work and Cash flow shows loan money only. See `AUDIT.md` §11.
+
+Run `notifications-phase4.sql` (after the Phase 1-3 files) for borrower notification choices, duplicate-proof reminders and the delivery log. See `AUDIT.md` §12.
