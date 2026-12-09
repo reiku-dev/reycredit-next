@@ -41,7 +41,7 @@ const { buildSoaHtml } = require("../lib/documents");
 let failures = 0;
 const check = (label, cond, detail) => { console.log((cond ? "PASS " : "FAIL ") + label + (cond || !detail ? "" : "  -> " + detail)); if (!cond) failures++; };
 
-const form = (over) => ({ name: "Sample Coborrower", email: "co@x.com", contact: "0917", idNum: "ID1", address: "Rizal", ccEmail: "",
+const form = (over) => ({ name: "Sample Coborrower", email: "co@x.com", contact: "0917", idNum: "ID1", address: "Rizal", ccEmail: "", reason: "test change",
   loanName: "Shared BPI loan", loanType: "Cash Loan", principal: 58100.52, rate: 0, terms: 12, fee: 0, startDate: "2026-02-10",
   dueDay: 10, partner: "", totalInterest: 0, totalPayable: 58100.52, monthlyAmort: 4841.71, lateFee: 0, lateFeeFrom: "", ...over });
 

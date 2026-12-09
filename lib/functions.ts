@@ -8,6 +8,10 @@ import { annualFromMonthly, effectiveMonthlyRate } from "./disclosure";
 import type { Config, LoanRow, BorrowerRow, LoanWithBorrower, BankInfo, EngineLoan, EnginePayment, PaymentRow, ScheduleRow, MailAttachment } from "./types";
 import { db } from "./supabase";
 import { hashPassword, verifyPassword } from "./auth";
+import { getContext } from "./context";
+import { audit, diff } from "./audit";
+import { loanPreview } from "./loan-math";
+import { RULES, checkPassword, hashToken, limitClear, limitHit, limitStatus, newToken, securityReady } from "./security";
 import { notifyBorrower, pushConfigured, vapidPublicKey, saveSubscription, removeSubscription, subscriptionState, type PushPayload } from "./push";
 import {
   MONTHS, round2, day0, today, fmtDate, peso, monthsBetween,
@@ -44,10 +48,11 @@ async function logEmail({ loanId, borrowerName, to, cc, type, subject, result, h
       resend_id: result.id || "",
     };
     // The body is kept so the Email log can show exactly what was sent. A password-reset email
-    // carries the new PIN in plain text, so its body is never stored.
-    const keepBody = html && type !== "reset_pin";
+    // carries a live link, so its body is never stored.
+    const keepBody = html && type !== "reset_pin" && type !== "reset_link";
     const withBody = { ...row };
-    if (keepBody) withBody.body_html = String(html);
+    // A set-password link carries a live one-time token; keep the email as sent but never the token itself.
+    if (keepBody) withBody.body_html = String(html).replace(/(\/reset#t=)[A-Za-z0-9_-]+/g, "$1\u2022\u2022\u2022\u2022");
     if (attachments && attachments.length) withBody.attachment_names = attachments.map((a: any) => a.filename).join(" | ");
     const { error } = await db().from("email_log").insert(withBody);
     // Until email-log-body.sql has been run the new columns don't exist; still record the send.
@@ -78,14 +83,27 @@ async function getConfig() {
   return cfg;
 }
 async function saveConfig(patch: any) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return { success: false, msg: "Nothing to save." };
+  for (const k of Object.keys(patch)) {
+    if (!/^[A-Z][A-Z0-9_]{1,60}$/.test(k)) return { success: false, msg: `"${k.slice(0, 40)}" is not a valid setting name.` };
+    if (String(patch[k] ?? "").length > 4000) return { success: false, msg: `The value for ${k} is too long.` };
+  }
   const rows = Object.keys(patch).map((key) => ({ key, value: String(patch[key] ?? "") }));
+  const before = await getConfig().catch(() => ({} as Config));
   const { error } = await db().from("config").upsert(rows, { onConflict: "key" });
-  return error ? { success: false, msg: error.message } : { success: true };
+  if (error) return { success: false, msg: error.message };
+  const dd = diff(before, Object.fromEntries(rows.map((r) => [r.key, r.value])), rows.map((r) => r.key));
+  if (dd.changed.length) await audit({ action: "config.update", entity: "config", entityId: dd.changed.join(","), old: dd.old, neu: dd.neu });
+  return { success: true };
 }
 async function resetConfigToDefaults() {
   const rows = Object.keys(DEFAULT_CONFIG).map((key) => ({ key, value: (DEFAULT_CONFIG as Config)[key] }));
+  const before = await getConfig().catch(() => ({} as Config));
   const { error } = await db().from("config").upsert(rows, { onConflict: "key" });
-  return error ? { success: false, msg: error.message } : { success: true, cfg: DEFAULT_CONFIG };
+  if (error) return { success: false, msg: error.message };
+  const dd = diff(before, DEFAULT_CONFIG as Config);
+  await audit({ action: "config.reset_to_defaults", entity: "config", old: dd.old, neu: dd.neu, reason: "Settings reset to defaults" });
+  return { success: true, cfg: DEFAULT_CONFIG };
 }
 
 /* ---------------- banks ---------------- */
@@ -101,14 +119,21 @@ async function addBankEntry(d: any) {
   return error ? { success: false, msg: error.message } : { success: true };
 }
 async function updateBankEntry(row: any, d: any) {
+  const { data: was } = await db().from("banks").select("*").eq("id", row).maybeSingle();
   const { error } = await db().from("banks").update({
     name: d.bank, statement_day: Number(d.statementDay) || 1, due_day: Number(d.dueDay) || 1, due_month: d.dueMonth || "Next Month",
   }).eq("id", row);
-  return error ? { success: false, msg: error.message } : { success: true };
+  if (error) return { success: false, msg: error.message };
+  const dd = diff(was, { name: d.bank, statement_day: Number(d.statementDay) || 1, due_day: Number(d.dueDay) || 1, due_month: d.dueMonth || "Next Month" }, ["name", "statement_day", "due_day", "due_month"]);
+  if (dd.changed.length) await audit({ action: "bank.update", entity: "bank", entityId: row, old: dd.old, neu: dd.neu });
+  return { success: true };
 }
 async function deleteBankEntry(row: any) {
+  const { data: was } = await db().from("banks").select("*").eq("id", row).maybeSingle();
   const { error } = await db().from("banks").delete().eq("id", row);
-  return error ? { success: false, msg: error.message } : { success: true };
+  if (error) return { success: false, msg: error.message };
+  await audit({ action: "bank.delete", entity: "bank", entityId: row, old: was });
+  return { success: true };
 }
 async function bankByName(name: string) {
   if (!name) return null;
@@ -119,96 +144,169 @@ async function bankByName(name: string) {
 
 /* ---------------- users / auth ---------------- */
 
-/** Portal PINs are 4 digits, so they are only safe together with the lockout below.
- *  Random, and never an obvious one (1234, 0000, 1111, 1212, 4321 ...). */
-function isWeakPin(p: any) {
-  if (/^(\d)\1{3}$/.test(p) || /^(\d\d)\1$/.test(p)) return true;
-  return ["0123", "1234", "2345", "3456", "4567", "5678", "6789", "3210", "4321", "5432", "6543", "7654", "8765", "9876", "2580", "1004"].includes(p);
-}
-function randomPin() {
-  const crypto = (require("crypto") as typeof import("crypto"));
-  for (;;) {
-    const p = String(crypto.randomInt(0, 10000)).padStart(4, "0");
-    if (!isWeakPin(p)) return p;
-  }
-}
+/*
+ * Sign-in protection (details in lib/security.ts and security-phase1.sql):
+ *  - 5 wrong passwords lock ONE ACCOUNT, 20 wrong passwords lock ONE IP ADDRESS. Locks last 15 minutes, then 1 h, 4 h, 16 h, 24 h
+ *    for repeat offenders, which is what makes old 4-digit PINs safe to keep.
+ *  - Unknown emails are counted and answered exactly like real ones, so the lockout cannot be used to find out who has an account.
+ *  - Nobody is ever emailed a password or PIN. Resets and first-time setup send a link with a random one-time token that is
+ *    stored only as a hash, expires, and works once.
+ *  - Changing a password, changing a role/email, or deactivating an account signs that account out everywhere (session_version).
+ */
+const RESET_LINK_MINUTES = 60, SETUP_LINK_MINUTES = 72 * 60;
+const LOCKED_MSG = (m: number) => `Too many wrong attempts. Try again in ${m} minute${m === 1 ? "" : "s"}, or use Forgot password.`;
+let _dummyHash = "";
+/** A password check always costs the same time, whether or not the account exists. */
+const dummyHash = () => _dummyHash || (_dummyHash = hashPassword(require("crypto").randomBytes(16).toString("hex")));
+const randomUnusableHash = () => hashPassword(require("crypto").randomBytes(32).toString("hex"));
 
-/* Lockout: 5 wrong passwords for an account locks it for 15 minutes (counting restarts after 30 quiet
- * minutes). Stored in login_attempts (login-lockout.sql). If that table has not been created yet the
- * checks quietly do nothing, so sign-in keeps working -- but run the SQL: without the lockout a 4-digit
- * PIN can be guessed. Resets for the same account are limited to 3 an hour. */
-const LOGIN_MAX_FAILS = 5, LOGIN_LOCK_MIN = 15, LOGIN_FAIL_MEMORY_MIN = 30, RESET_MAX_PER_HOUR = 3;
-async function attemptRow(email: string) {
-  try { const { data, error } = await db().from("login_attempts").select("*").eq("email", email).maybeSingle(); return error ? null : data || null; }
-  catch (e) { return null; }
+async function userByEmail(email: string) {
+  const { data } = await db().from("users").select("*").eq("email", norm(email)).maybeSingle();
+  return data || null;
 }
-async function saveAttempt(email: string, existing: any, patch: any) {
+/** Signs the account out everywhere. Tolerates the column not existing yet (security-phase1.sql not run). */
+async function revokeSessions(userId: any) {
   try {
-    if (existing) await db().from("login_attempts").update(patch).eq("email", email);
-    else await db().from("login_attempts").insert({ email, ...patch });
-  } catch (e) { /* table missing: no lockout, sign-in still works */ }
+    const { data: u } = await db().from("users").select("*").eq("id", userId).maybeSingle();
+    if (!u) return;
+    const { error } = await db().from("users").update({ session_version: (Number(u.session_version) || 0) + 1 }).eq("id", userId);
+    if (error) console.error("[security] could not revoke sessions: " + error.message + " (run security-phase1.sql)");
+  } catch (e) { console.error("[security] could not revoke sessions: " + (e && e.message)); }
 }
-function minutesLeft(iso: string) { return Math.max(1, Math.ceil((new Date(iso).getTime() - Date.now()) / 60000)); }
 
 async function validateLogin(email: string, pass: string) {
-  if (!email || !pass) return { success: false };
+  if (typeof email !== "string" || typeof pass !== "string" || !email || !pass || email.length > 254 || pass.length > 200) return { success: false };
   const e = norm(email);
-  const att = await attemptRow(e);
-  if (att && att.locked_until && new Date(att.locked_until).getTime() > Date.now()) {
-    const m = minutesLeft(att.locked_until);
-    return { success: false, locked: true, msg: `Too many wrong attempts. Try again in ${m} minute${m === 1 ? "" : "s"}, or use Forgot password.` };
-  }
-  const { data } = await db().from("users").select("*").eq("email", e).maybeSingle();
-  if (!data) return { success: false };
-  if (!verifyPassword(pass, data.password_hash)) {
-    const recent = att && att.last_failure && (Date.now() - new Date(att.last_failure).getTime()) < LOGIN_FAIL_MEMORY_MIN * 60000;
-    const fails = (recent ? Number(att.failures) || 0 : 0) + 1;
-    const lock = fails >= LOGIN_MAX_FAILS;
-    await saveAttempt(e, att, { failures: lock ? 0 : fails, last_failure: new Date().toISOString(), locked_until: lock ? new Date(Date.now() + LOGIN_LOCK_MIN * 60000).toISOString() : null });
-    if (lock) return { success: false, locked: true, msg: `Too many wrong attempts. Try again in ${LOGIN_LOCK_MIN} minutes, or use Forgot password.` };
+  const ip = getContext().ip || "unknown";
+  if (!(await securityReady())) return { success: false, msg: "Sign-in is temporarily unavailable. Please try again later." };
+  const acctKey = `login:acct:${e}`, ipKey = `login:ip:${ip}`;
+  const [a, i] = await Promise.all([limitStatus(acctKey), limitStatus(ipKey)]);
+  if (a.locked || i.locked) return { success: false, locked: true, msg: LOCKED_MSG(Math.max(a.minutes, i.minutes)) };
+
+  const user = await userByEmail(e);
+  const good = verifyPassword(pass, user ? user.password_hash : dummyHash()) && !!user && user.active !== false;
+  if (!good) {
+    const [ra, ri] = await Promise.all([limitHit(acctKey, RULES.loginAcct), limitHit(ipKey, RULES.loginIp)]);
+    if (ra.locked || ri.locked) return { success: false, locked: true, msg: LOCKED_MSG(Math.max(ra.minutes, ri.minutes)) };
     return { success: false };
   }
-  if (att && (att.failures || att.locked_until)) await saveAttempt(e, att, { failures: 0, last_failure: null, locked_until: null });
-  return { success: true, email: data.email, role: data.role };
+  await limitClear(acctKey);
+  return { success: true, email: user.email, role: user.role, sv: Number(user.session_version) || 0 };
 }
-async function changeUserPassword(email: string, newPass: string) {
+
+/** Asks a signed-in person to type their own password again before something sensitive. */
+async function reauthenticate(actorEmail: string | undefined, password: any): Promise<string | null> {
+  if (!actorEmail) return "Not allowed.";
+  if (typeof password !== "string" || !password) return "Enter your password to confirm.";
+  const key = `reauth:acct:${actorEmail}`;
+  const st = await limitStatus(key);
+  if (st.locked) return `Too many wrong passwords. Try again in ${st.minutes} minute${st.minutes === 1 ? "" : "s"}.`;
+  const u = await userByEmail(actorEmail);
+  if (!u || u.active === false || !verifyPassword(password, u.password_hash)) {
+    await limitHit(key, RULES.reauth);
+    return "That password is not right.";
+  }
+  await limitClear(key);
+  return null;
+}
+
+async function changeUserPassword(email: string, newPass: string, currentPass?: string) {
   if (!email) return "Error: No email provided.";
-  const { error } = await db().from("users").update({ password_hash: hashPassword(newPass) }).eq("email", norm(email));
-  return error ? "Error: " + error.message : "Success";
+  const user = await userByEmail(email);
+  if (!user) return "Error: Account not found.";
+  const bad = await reauthenticate(user.email, currentPass);
+  if (bad) return "Error: " + (bad === "That password is not right." ? "Your current password is wrong." : bad);
+  const weak = checkPassword(newPass, user);
+  if (weak) return "Error: " + weak;
+  if (verifyPassword(newPass, user.password_hash)) return "Error: Choose a different password than your current one.";
+  const { error } = await db().from("users").update({ password_hash: hashPassword(newPass) }).eq("id", user.id);
+  if (error) return "Error: " + error.message;
+  await revokeSessions(user.id);   // every other device is signed out; the route re-signs this one
+  await audit({ action: "user.password_change", entity: "user", entityId: user.id, neu: { email: user.email, by: "account owner" } });
+  return "Success";
 }
-const RESET_SENT = { success: true, msg: "If that email has an account, a new PIN is on its way." };
+
+/** Creates a one-time link token for an account (older unused ones stop working). Returns the token, or null if it could not be saved. */
+async function issueLinkToken(user: any, purpose: "reset" | "setup", minutes: number): Promise<string | null> {
+  try {
+    const { data: old } = await db().from("password_resets").select("*").eq("user_id", user.id);
+    const nowIso = new Date().toISOString();
+    for (const r of old || []) if (!r.used_at) await db().from("password_resets").update({ used_at: nowIso }).eq("id", r.id);
+    const { token, hash } = newToken();
+    const { error } = await db().from("password_resets").insert({
+      user_id: user.id, email: user.email, token_hash: hash, purpose,
+      expires_at: new Date(Date.now() + minutes * 60000).toISOString(), created_at: nowIso,
+    });
+    if (error) throw new Error(error.message);
+    return token;
+  } catch (err) {
+    console.error("[security] could not create a reset token: " + (err && err.message) + " (run security-phase1.sql)");
+    return null;
+  }
+}
+const siteBase = (cfg: Config) => String(cfg.PORTAL_URL || process.env.NEXT_PUBLIC_SITE_URL || "https://reycredits.com").trim().replace(/\/+$/, "");
+/** The link goes after "#" so the token is never sent to a server, a log or a referrer. */
+const linkFor = (cfg: Config, token: string) => `${siteBase(cfg)}/reset#t=${token}`;
+
+const RESET_SENT = { success: true, msg: "If that email has an account, a reset link is on its way." };
 async function resetPasswordToDefault(email: string) {
-  if (!email) return { success: false, msg: "Enter your email address." };
+  if (typeof email !== "string" || !email.trim() || email.length > 254) return { success: false, msg: "Enter your email address." };
   const e = norm(email);
-  const { data: user } = await db().from("users").select("*").eq("email", e).maybeSingle();
-  if (!user) return RESET_SENT;                      // same answer whether or not the account exists
-  // At most 3 resets an hour per account, so this cannot be used to keep overwriting someone's password.
-  const att = await attemptRow(e);
-  const windowOpen = att && att.reset_window_start && (Date.now() - new Date(att.reset_window_start).getTime()) < 3600000;
-  const used = windowOpen ? Number(att.resets) || 0 : 0;
-  if (used >= RESET_MAX_PER_HOUR) return { success: false, msg: "Too many reset requests. Please try again in an hour." };
-  await saveAttempt(e, att, { resets: used + 1, reset_window_start: windowOpen ? att.reset_window_start : new Date().toISOString() });
-  // Admin passwords are never reset by email (anyone who knew the address could otherwise attack the admin login).
+  const ip = getContext().ip || "unknown";
+  const [a, i] = await Promise.all([limitStatus(`reset:acct:${e}`), limitStatus(`reset:ip:${ip}`)]);
+  if (a.locked || i.locked) return { success: false, msg: "Too many reset requests. Please try again later." };
+  // Counted for every address, real or not, so the answer never depends on whether the account exists.
+  await Promise.all([limitHit(`reset:acct:${e}`, RULES.resetAcct), limitHit(`reset:ip:${ip}`, RULES.resetIp)]);
+  const user = await userByEmail(e);
+  // Admin passwords are never reset by email (anyone who knew the address could otherwise go after the admin login).
   // The owner changes it in the Supabase table editor, or signs in and uses Change password.
-  if (user.role === "ADMIN") return RESET_SENT;
-  await setPinAndEmail(user, { forced: false });
-  await saveAttempt(e, await attemptRow(e), { failures: 0, last_failure: null, locked_until: null });
+  if (!user || user.role === "ADMIN" || user.active === false) return RESET_SENT;
+  await sendAccessLink(user, { purpose: "reset" });
   return RESET_SENT;
 }
-/** Sets a fresh random PIN and emails it. The PIN itself is never stored in the email log. */
-async function setPinAndEmail(user: any, { forced }: { forced?: boolean }) {
-  const pin = randomPin();
-  await db().from("users").update({ password_hash: hashPassword(pin) }).eq("id", user.id);
+
+/** Emails a one-time set-your-password link. The link, not a password, is all that is ever sent. */
+async function sendAccessLink(user: any, { purpose, forced }: { purpose: "reset" | "setup"; forced?: boolean }) {
+  const minutes = purpose === "setup" || forced ? SETUP_LINK_MINUTES : RESET_LINK_MINUTES;
+  const token = await issueLinkToken(user, purpose, minutes);
+  if (!token) return { sent: false, link: null as string | null };
+  await audit({ action: "user.reset_link_issued", entity: "user", entityId: user.id, neu: { email: user.email, purpose, valid_minutes: minutes } });
   const { data: borrower } = await db().from("borrowers").select("name").eq("email", user.email).maybeSingle();
   const cfg = await getConfig();
+  const link = linkFor(cfg, token);
   try {
     const { sendMail } = (require("./mailer") as typeof import("./mailer"));
     const templates = (require("./email-templates") as typeof import("./email-templates"));
-    const mail = templates.resetPinEmail(cfg, { name: borrower?.name, email: user.email, pin, forced });
+    const mail = templates.resetLinkEmail(cfg, { name: borrower?.name, email: user.email, link, forced, hours: Math.round(minutes / 60) });
     const result = await sendMail({ to: user.email, subject: mail.subject, html: mail.html, fromName: cfg.COMPANY_NAME });
-    await logEmail({ borrowerName: borrower?.name, to: user.email, type: "reset_pin", subject: mail.subject, result });
-    return { pin, sent: !!(result && result.success) };
-  } catch (err) { return { pin, sent: false }; }
+    await logEmail({ borrowerName: borrower?.name, to: user.email, type: "reset_link", subject: mail.subject, result });
+    return { sent: !!(result && result.success), link };
+  } catch (err) { return { sent: false, link }; }
+}
+
+/** Finishes a reset or first-time setup: the person arrives from the emailed link and chooses a new password. */
+async function completePasswordReset(token: string, newPassword: string) {
+  const INVALID = { success: false, msg: "This link is not valid any more. Ask for a new one from the sign-in page." };
+  const ip = getContext().ip || "unknown";
+  const st = await limitStatus(`token:ip:${ip}`);
+  if (st.locked) return { success: false, msg: "Too many attempts. Please try again later." };
+  if (typeof token !== "string" || token.length < 20 || token.length > 200) { await limitHit(`token:ip:${ip}`, RULES.tokenIp); return INVALID; }
+  const hash = hashToken(token);
+  const { data: row } = await db().from("password_resets").select("*").eq("token_hash", hash).maybeSingle();
+  if (!row || row.used_at || new Date(row.expires_at).getTime() <= Date.now()) { await limitHit(`token:ip:${ip}`, RULES.tokenIp); return INVALID; }
+  const { data: user } = await db().from("users").select("*").eq("id", row.user_id).maybeSingle();
+  if (!user || user.active === false || user.role === "ADMIN") { await limitHit(`token:ip:${ip}`, RULES.tokenIp); return INVALID; }
+  const weak = checkPassword(newPassword, user);
+  if (weak) return { success: false, msg: weak };            // the link stays valid so they can try again
+  // Claim the token first. Only one of two simultaneous requests can win this update.
+  const { data: won } = await db().from("password_resets").update({ used_at: new Date().toISOString() }).eq("id", row.id).is("used_at", null).select("id");
+  if (!won || !won.length) return INVALID;
+  const { error } = await db().from("users").update({ password_hash: hashPassword(newPassword) }).eq("id", user.id);
+  if (error) return { success: false, msg: "Couldn't save the new password. Ask for a new link and try again." };
+  await revokeSessions(user.id);
+  await limitClear(`login:acct:${norm(user.email)}`);
+  await audit({ action: row.purpose === "setup" ? "user.password_setup" : "user.password_reset", entity: "user", entityId: user.id, neu: { email: user.email, via: "emailed link" } });
+  return { success: true, msg: "Your password is set. You can sign in now." };
 }
 
 /** Borrowers still on the old default password 1234 (the only weak password this app ever handed out). */
@@ -220,30 +318,117 @@ async function auditWeakPasswords() {
   const nameBy = new Map((bs || []).map((b: any) => [norm(b.email), b.name]));
   return { success: true, count: weak.length, total: (data || []).length, users: weak.map((u: any) => ({ email: u.email, name: nameBy.get(norm(u.email)) || "" })) };
 }
-/** Gives each of those borrowers a random PIN and emails it to them. */
-async function resetWeakPasswords() {
+/** Locks each of those accounts (their old password stops working now) and emails the borrower a link to choose a new one. */
+async function resetWeakPasswords(confirmPassword?: string) {
+  const bad = await reauthenticate(getContext().actor, confirmPassword);
+  if (bad) return { success: false, msg: bad };
   const { data, error } = await db().from("users").select("*").eq("role", "BORROWER");
   if (error) return { success: false, msg: error.message };
-  let done = 0, emailed = 0; const failed = [];
+  let done = 0, emailed = 0; const failed: string[] = [];
   for (const u of data || []) {
     if (!verifyPassword("1234", u.password_hash)) continue;
-    const r = await setPinAndEmail(u, { forced: true });
+    await db().from("users").update({ password_hash: randomUnusableHash() }).eq("id", u.id);
+    await revokeSessions(u.id);
+    const r = await sendAccessLink(u, { purpose: "reset", forced: true });
     done++; if (r.sent) emailed++; else failed.push(u.email);
   }
+  await audit({ action: "user.weak_passwords_secured", entity: "user", neu: { accounts: done, emailed, failed: failed.length } });
   return { success: true, changed: done, emailed, failed };
 }
 async function getUsersList() {
   const { data, error } = await db().from("users").select("*").order("email");
   if (error) throw new Error(error.message);
-  return (data || []).map((u: any) => ({ row: u.id, email: u.email, password: "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022", role: u.role }));
+  return (data || []).map((u: any) => ({ row: u.id, email: u.email, password: "••••••••", role: u.role, active: u.active !== false }));
 }
+/**
+ * Admin edits to a sign-in account. Any change needs the admin's own password again (d.confirmPassword), a new password must
+ * pass the password rules, the last active admin can't be removed, and nobody can demote or deactivate themselves.
+ * Every change signs that account out everywhere.
+ */
 async function updateUserAdmin(row: any, d: any) {
+  d = d || {};
+  const actor = getContext().actor;
+  const { data: target } = await db().from("users").select("*").eq("id", row).maybeSingle();
+  if (!target) return { success: false, msg: "Account not found." };
   const patch: Record<string, any> = {};
-  if (d.email) patch.email = norm(d.email);
-  if (d.password) patch.password_hash = hashPassword(d.password);
-  if (d.role) patch.role = d.role;
+  if (d.email !== undefined && d.email !== "" && norm(d.email) !== norm(target.email)) {
+    const ne = norm(d.email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ne) || ne.length > 254) return { success: false, msg: "That email address doesn't look right." };
+    if (await userByEmail(ne)) return { success: false, msg: "Another account already uses that email." };
+    patch.email = ne;
+  }
+  if (d.password) {
+    const weak = checkPassword(d.password, { email: patch.email || target.email, role: patch.role || target.role });
+    if (weak) return { success: false, msg: weak };
+    patch.password_hash = hashPassword(d.password);
+  }
+  if (d.role !== undefined && d.role !== target.role) {
+    if (d.role !== "ADMIN" && d.role !== "BORROWER") return { success: false, msg: "Role must be ADMIN or BORROWER." };
+    patch.role = d.role;
+  }
+  if (d.active !== undefined && (d.active !== false) !== (target.active !== false)) {
+    if (typeof d.active !== "boolean") return { success: false, msg: "Active must be true or false." };
+    patch.active = d.active;
+  }
+  if (!Object.keys(patch).length) return { success: false, msg: "Nothing to change." };
+
+  const bad = await reauthenticate(actor, d.confirmPassword);
+  if (bad) return { success: false, msg: bad };
+
+  const losesAdmin = target.role === "ADMIN" && (patch.role === "BORROWER" || patch.active === false);
+  if (losesAdmin) {
+    if (actor && norm(actor) === norm(target.email)) return { success: false, msg: "You can't demote or deactivate your own account. Ask another admin." };
+    const { data: admins } = await db().from("users").select("*").eq("role", "ADMIN");
+    const others = (admins || []).filter((u: any) => u.id !== target.id && u.active !== false);
+    if (!others.length) return { success: false, msg: "That would leave no active admin. Make another admin first." };
+  }
   const { error } = await db().from("users").update(patch).eq("id", row);
-  return error ? { success: false, msg: error.message } : { success: true };
+  if (error) return { success: false, msg: error.message };
+  await revokeSessions(row);
+  await audit({ action: "user.update", entity: "user", entityId: row,
+    old: { email: target.email, role: target.role, active: target.active !== false }, neu: { email: patch.email ?? target.email, role: patch.role ?? target.role, active: patch.active ?? (target.active !== false), credential_changed: !!patch.password_hash } });
+  return { success: true };
+}
+
+/** The audit trail, newest first. Admin only. Filters: action, entity, loanId, free-text q. */
+async function getAuditLog(f?: { action?: string; entity?: string; loanId?: number; q?: string; offset?: number; limit?: number }) {
+  try {
+    f = f || {};
+    let q: any = db().from("audit_log").select("*");
+    if (f.action) q = q.eq("action", String(f.action));
+    if (f.entity) q = q.eq("entity", String(f.entity));
+    if (f.loanId) q = q.eq("loan_id", Number(f.loanId));
+    const { data, error } = await q.order("id", { ascending: false }).limit(2000);
+    if (error) return { success: false, msg: /audit_log/i.test(error.message) ? "The audit log isn't set up yet. Run integrity-phase2.sql in Supabase." : error.message };
+    const needle = String(f.q || "").trim().toLowerCase();
+    const all = (data || []).filter((r: any) => !needle || JSON.stringify([r.actor, r.action, r.entity, r.entity_id, r.reason, r.old_value, r.new_value]).toLowerCase().includes(needle));
+    const offset = Math.max(0, Number(f.offset) || 0), limit = Math.min(200, Math.max(1, Number(f.limit) || 50));
+    return { success: true, total: all.length, rows: all.slice(offset, offset + limit).map((r: any) => ({
+      id: r.id, at: r.at, actor: r.actor, actorRole: r.actor_role || "", ip: r.ip || "", action: r.action, entity: r.entity, entityId: r.entity_id || "",
+      loanId: r.loan_id || null, oldValue: r.old_value, newValue: r.new_value, reason: r.reason || "" })) };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/** What the owner still has to do for the security features to be fully on. Admin only. */
+async function getSecurityStatus() {
+  const probe = async (table: string, cols: string) => { try { const { error } = await db().from(table).select(cols).limit(1); return !error; } catch (e) { return false; } };
+  const rateLimits = await probe("rate_limits", "key");
+  const resets = await probe("password_resets", "id");
+  const sessionCols = await probe("users", "session_version,active");
+  const auditTable = await probe("audit_log", "id");
+  const payStatus = await probe("payments", "status");
+  const missing: string[] = [];
+  if (!rateLimits) missing.push("rate_limits");
+  if (!resets) missing.push("password_resets");
+  if (!sessionCols) missing.push("users.session_version / users.active");
+  if (!auditTable) missing.push("audit_log (run integrity-phase2.sql)");
+  if (!payStatus) missing.push("payments.status (run integrity-phase2.sql)");
+  return {
+    success: true, ok: missing.length === 0, missing,
+    enforced: process.env.REQUIRE_SECURITY_MIGRATION === "1",
+    sessionSecretOk: String(process.env.SESSION_SECRET || "").length >= 32,
+    cronSecretOk: !!process.env.CRON_SECRET,
+  };
 }
 
 /* ---------------- data loading helpers ---------------- */
@@ -291,10 +476,13 @@ function toEngineLoan(loanRow: LoanRow, banksById: Map<number, BankInfo>): Engin
   };
 }
 
+/** A reversed payment is kept in the table (with who/when/why) but never counts toward anything. */
+const isActivePayment = (p: any) => !p || p.status !== "reversed";
+
 /** All payments for one loan, shaped for the engine. */
 async function paymentsForLoan(loanId: number): Promise<EnginePayment[]> {
   const { data } = await db().from("payments").select("*").eq("loan_id", loanId).order("paid_date");
-  return (data || []).map((p: any) => ({ month: p.for_month, amount: Number(p.amount), date: p.paid_date ? new Date(p.paid_date) : null, receiptNo: p.receipt_no, method: p.method }));
+  return (data || []).filter(isActivePayment).map((p: any) => ({ id: p.id, month: p.for_month, amount: Number(p.amount), date: p.paid_date ? new Date(p.paid_date) : null, receiptNo: p.receipt_no, method: p.method }));
 }
 
 /** All payments for a set of loan ids in one query, grouped by loan_id. */
@@ -302,9 +490,9 @@ async function paymentsForLoans(loanIds: number[]) {
   const map = new Map<number, EnginePayment[]>();
   if (!loanIds.length) return map;
   const { data } = await db().from("payments").select("*").in("loan_id", loanIds).order("paid_date");
-  for (const p of data || []) {
+  for (const p of (data || []).filter(isActivePayment)) {
     const arr = map.get(p.loan_id) || [];
-    arr.push({ month: p.for_month, amount: Number(p.amount), date: p.paid_date ? new Date(p.paid_date) : null, receiptNo: p.receipt_no, method: p.method });
+    arr.push({ id: p.id, month: p.for_month, amount: Number(p.amount), date: p.paid_date ? new Date(p.paid_date) : null, receiptNo: p.receipt_no, method: p.method });
     map.set(p.loan_id, arr);
   }
   return map;
@@ -350,10 +538,10 @@ async function loanPayload(loanRow: LoanWithBorrower, banksById: Map<number, Ban
       const a = fig.money.applied.find((x) => x.index === i);
       if (isWaiver(p)) {
         const w = fig.money.waivers.find((x) => x.index === i);
-        return { month: p.month, amount: p.amount, date: p.date ? fmtDate(p.date, "MM/dd/yyyy") : "", receiptNo: p.receiptNo, waiver: true,
+        return { id: p.id, month: p.month, amount: p.amount, date: p.date ? fmtDate(p.date, "MM/dd/yyyy") : "", receiptNo: p.receiptNo, waiver: true,
           waivedApplied: w ? w.applied : 0, waivedUnused: w ? w.unused : p.amount, toCharges: 0, toInstalments: 0 };
       }
-      return { month: p.month, amount: p.amount, date: p.date ? fmtDate(p.date, "MM/dd/yyyy") : "", receiptNo: p.receiptNo, toCharges: a ? a.toCharges : 0, toInstalments: a ? a.toInstalments : p.amount };
+      return { id: p.id, month: p.month, amount: p.amount, date: p.date ? fmtDate(p.date, "MM/dd/yyyy") : "", receiptNo: p.receiptNo, toCharges: a ? a.toCharges : 0, toInstalments: a ? a.toInstalments : p.amount };
     }),
   };
 }
@@ -561,6 +749,10 @@ async function decideProfileRequest(id: number, approve: boolean, note?: string)
       }
       const { error: uErr } = await db().from("borrowers").update(patch).eq("id", b.id);
       if (uErr) { await db().from("profile_requests").update({ status: "pending", note: "", decided_at: null }).eq("id", r.id); return { success: false, msg: uErr.message }; }
+      await audit({ action: "borrower.profile_change", entity: "borrower", entityId: b.id,
+        old: Object.fromEntries(Object.keys(patch).map((k) => [k, b[k]])), neu: patch, reason: cleanNote || `Approved request #${r.id}` });
+    } else {
+      await audit({ action: "borrower.profile_request_declined", entity: "profile_request", entityId: r.id, neu: { status: "declined" }, reason: cleanNote || null });
     }
 
     // Tell the borrower (email to the address that's now on file, plus a push).
@@ -602,12 +794,43 @@ async function resolveBank(nameOrEmpty: string) {
   return b ? { bankId: b.id, dueDay: b.dueDay } : { bankId: null, dueDay: 1 };
 }
 
+/**
+ * Checks a loan form on the server (the browser's checks are only a convenience). The totals are always worked out here from
+ * principal, monthly rate, terms and fee with the same formula the form preview uses; if the browser sent different totals the
+ * save is refused, so nobody can store a loan whose figures don't match its terms.
+ */
+function validateLoanInput(d: any, { needBorrower }: { needBorrower: boolean }): { ok: true } | { ok: false; msg: string } {
+  const num = (v: any) => (v === "" || v === null || v === undefined ? NaN : Number(v));
+  const principal = num(d.principal), terms = num(d.terms), rate = num(d.rate), fee = d.fee === undefined || d.fee === "" ? 0 : num(d.fee);
+  if (needBorrower) {
+    if (!String(d.name || "").trim() || String(d.name).length > 120) return { ok: false, msg: "Enter the borrower's name." };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(norm(d.email)) || norm(d.email).length > 254) return { ok: false, msg: "Enter a valid email address." };
+  }
+  if (!String(d.loanName || d.loanType || "").trim() || String(d.loanName || d.loanType).length > 120) return { ok: false, msg: "Give the loan a name." };
+  if (!(principal > 0) || principal > 100_000_000) return { ok: false, msg: "The amount borrowed must be more than 0." };
+  if (!Number.isInteger(terms) || terms < 1 || terms > 120) return { ok: false, msg: "Terms must be a whole number of months from 1 to 120." };
+  if (!(rate >= 0) || rate > 100) return { ok: false, msg: "The monthly rate must be from 0 to 100." };
+  if (!(fee >= 0) || fee > principal) return { ok: false, msg: "The processing fee can't be negative or more than the amount borrowed." };
+  if (!/^\d{4}-\d{2}-\d{2}/.test(String(d.startDate || "")) || isNaN(new Date(String(d.startDate).slice(0, 10) + "T00:00:00Z").getTime())) return { ok: false, msg: "Choose a valid start date." };
+  const due = Number(d.dueDay);
+  if (d.dueDay !== undefined && d.dueDay !== "" && d.dueDay !== 0 && !(Number.isInteger(due) && due >= 1 && due <= 31)) return { ok: false, msg: "The due day must be from 1 to 31." };
+  for (const k of ["lateFee"]) if (d[k] !== undefined && d[k] !== "" && !(Number(d[k]) >= 0)) return { ok: false, msg: "The late fee can't be negative." };
+  if (d.penaltyRate !== undefined && String(d.penaltyRate).trim() !== "" && !(Number(d.penaltyRate) >= 0 && Number(d.penaltyRate) <= 100)) return { ok: false, msg: "The penalty rate must be from 0 to 100." };
+  const f = loanPreview({ principal, rate, terms, fee });
+  const same = (a: any, b: number) => a === undefined || a === null || a === "" || Math.abs(Number(a) - b) <= 1;
+  if (!same(d.totalInterest, f.interest) || !same(d.totalPayable, f.total) || !same(d.monthlyAmort, f.amort)) {
+    return { ok: false, msg: "The totals don't match the loan terms. Refresh the form and try again." };
+  }
+  return { ok: true };
+}
+
 function loanFieldsFromForm(d: any, bankId: number | null, dueDay: number) {
+  const f = loanPreview({ principal: Number(d.principal), rate: Number(d.rate), terms: Number(d.terms), fee: Number(d.fee) || 0 });
   return {
     loan_name: d.loanName || d.loanType, loan_type: d.loanType || "",
-    start_date: d.startDate, principal: d.principal, terms: d.terms,
-    monthly_rate: d.rate, processing_fee: d.fee || 0, total_interest: d.totalInterest,
-    total_payable: d.totalPayable, monthly_amort: d.monthlyAmort,
+    start_date: String(d.startDate).slice(0, 10), principal: round2(Number(d.principal)), terms: Number(d.terms),
+    monthly_rate: Number(d.rate), processing_fee: round2(Number(d.fee) || 0), total_interest: round2(f.interest),
+    total_payable: round2(f.total), monthly_amort: round2(f.amort),
     bank_id: bankId, due_day: Number(d.dueDay) || dueDay || 1,
   };
 }
@@ -688,12 +911,16 @@ async function setBankCost(rowIndex: number, monthly: number, fee: number, terms
     const banksById = await allBanksById();
     const fresh = await loanWithBorrower(rowIndex);
     if (!fresh) return { success: false, msg: "Loan not found." };
+    const dd = diff(loanSnapshot(loanRow), loanSnapshot(fresh), ["bank_monthly", "bank_fee", "bank_terms"]);
+    if (dd.changed.length) await audit({ action: "loan.bank_cost_change", entity: "loan", entityId: rowIndex, loanId: rowIndex, old: dd.old, neu: dd.neu });
     return { success: true, detail: await loanPayload(fresh, banksById, Number(cfg.PENALTY_RATE) || 0, { admin: true }) };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
 async function addNewBorrower(d: any) {
   try {
+    const v = validateLoanInput(d, { needBorrower: true });
+    if (!v.ok) return { success: false, msg: v.msg };
     const email = norm(d.email);
     const { data: existing } = await db().from("borrowers").select("id").eq("email", email).maybeSingle();
     if (existing) return { success: false, msg: "That email already has a loan on file. Use \u201CAdd loan\u201D instead." };
@@ -714,18 +941,23 @@ async function addNewBorrower(d: any) {
     const lf = await saveLateFee(loan.id, d, null);   // before the welcome email, so its agreement shows the fee
     const pr = await savePenaltyRate(loan.id, d, null);
     const bc = await saveBankCost(loan.id, d, null);
+    const fresh = await loanWithBorrower(loan.id);
+    await audit({ action: "loan.create", entity: "loan", entityId: loan.id, loanId: loan.id, neu: { borrower: { name: borrower.name, email }, loan: loanSnapshot(fresh || loan) }, reason: "New borrower" });
 
-    // A random 4-digit PIN for every borrower (the form no longer offers a password, and nothing is hard-coded).
-    const pin = randomPin();
-    await db().from("users").insert({ email: email, password_hash: hashPassword(pin), role: "BORROWER" });
+    // The borrower gets a login nobody knows the password of; the welcome email carries a one-time link to choose their own.
+    await db().from("users").insert({ email: email, password_hash: randomUnusableHash(), role: "BORROWER" });
 
-    try { await sendWelcomeEmailWithPin(loan.id, pin); } catch (e) { /* loan is saved either way */ }
-    return { success: true, msg: "Borrower saved. Welcome email sent." + (lf.ok ? "" : " " + lf.msg) + (pr.ok ? "" : " " + pr.msg) + (bc.ok ? "" : " " + bc.msg), rowIndex: loan.id, pin };
+    let welcomed = "";
+    try { welcomed = await sendWelcomeEmail(loan.id); } catch (e) { /* loan is saved either way */ }
+    const emailed = /^\u2705/.test(welcomed);
+    return { success: true, msg: "Borrower saved. " + (emailed ? "Welcome email with a set-password link sent." : "The welcome email did not go out \u2014 use Resend welcome on the loan page.") + (lf.ok ? "" : " " + lf.msg) + (pr.ok ? "" : " " + pr.msg) + (bc.ok ? "" : " " + bc.msg), rowIndex: loan.id, setupSent: emailed };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
 async function addLoanToExistingBorrower(d: any) {
   try {
+    const v = validateLoanInput(d, { needBorrower: false });
+    if (!v.ok) return { success: false, msg: v.msg };
     const { data: borrower } = await db().from("borrowers").select("id").eq("email", norm(d.email)).maybeSingle();
     if (!borrower) return { success: false, msg: "Borrower not found." };
     const { data: dupe } = await db().from("loans").select("id").eq("borrower_id", borrower.id).eq("loan_name", d.loanName || d.loanType).maybeSingle();
@@ -739,16 +971,43 @@ async function addLoanToExistingBorrower(d: any) {
     const lf = await saveLateFee(loan.id, d, null);   // before the notice, so the agreement it attaches shows the fee
     const pr = await savePenaltyRate(loan.id, d, null);
     const bc = await saveBankCost(loan.id, d, null);
+    const fresh = await loanWithBorrower(loan.id);
+    await audit({ action: "loan.create", entity: "loan", entityId: loan.id, loanId: loan.id, neu: { borrower: { email: norm(d.email) }, loan: loanSnapshot(fresh || loan) }, reason: "Added to existing borrower" });
 
     try { await sendNewLoanNotification(loan.id); } catch (e) { /* loan is saved either way */ }
     return { success: true, msg: "Loan added. Agreement emailed to the borrower." + (lf.ok ? "" : " " + lf.msg) + (pr.ok ? "" : " " + pr.msg) + (bc.ok ? "" : " " + bc.msg), rowIndex: loan.id };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
+/** The loan columns worth recording in the audit log (no joins, no timestamps). */
+const LOAN_AUDIT_FIELDS = ["loan_name", "loan_type", "start_date", "principal", "terms", "monthly_rate", "processing_fee", "total_interest", "total_payable", "monthly_amort", "bank_id", "due_day", "late_fee", "late_fee_from", "penalty_rate", "bank_monthly", "bank_fee", "bank_terms", "closed"];
+const BORROWER_AUDIT_FIELDS = ["name", "email", "contact", "address", "valid_id", "cc_email"];
+/** Terms that change what a borrower owes or when: changing any of them needs a written reason. */
+const MONEY_TERM_FIELDS = ["principal", "terms", "monthly_rate", "processing_fee", "penalty_rate", "late_fee", "late_fee_from", "start_date", "due_day"];
+function loanSnapshot(row: any) {
+  const o: Record<string, any> = {};
+  for (const k of LOAN_AUDIT_FIELDS) if (row && row[k] !== undefined) o[k] = row[k];
+  return o;
+}
+function borrowerSnapshot(row: any) {
+  const o: Record<string, any> = {};
+  for (const k of BORROWER_AUDIT_FIELDS) if (row && row[k] !== undefined) o[k] = row[k];
+  return o;
+}
+
 async function updateBorrower(rowIndex: number, d: any) {
   try {
     const loanRow = await loanWithBorrower(rowIndex);
     if (!loanRow) return { success: false, msg: "Loan not found." };
+    const v = validateLoanInput(d, { needBorrower: true });
+    if (!v.ok) return { success: false, msg: v.msg };
+    // What the borrower owes or when they owe it is changing: a written reason is required and goes in the audit log.
+    const plan = diff(loanSnapshot(loanRow), { ...loanSnapshot(loanRow), ...loanFieldsFromForm(d, null, 0), bank_id: undefined, due_day: Number(d.dueDay) || loanRow.due_day,
+      late_fee: d.lateFee === undefined ? loanRow.late_fee : Math.max(0, round2(d.lateFee)),
+      penalty_rate: d.penaltyRate === undefined ? loanRow.penalty_rate : (String(d.penaltyRate).trim() === "" ? null : round2(d.penaltyRate)) }, MONEY_TERM_FIELDS);
+    const reason = String(d.reason || "").trim();
+    if (plan.changed.length && reason.length < 5) return { success: false, msg: `Give a short reason for changing ${plan.changed.map((k) => k.replace(/_/g, " ")).join(", ")}.` };
+    const beforeBorrower = borrowerSnapshot(loanRow.borrowers);
     const { bankId, dueDay } = await resolveBank(d.partner || d.bank);
 
     const oldEmail = norm(loanRow.borrowers.email), newEmail = norm(d.email);
@@ -772,22 +1031,45 @@ async function updateBorrower(rowIndex: number, d: any) {
     if (!pr.ok) return { success: false, msg: pr.msg };
     const bc = await saveBankCost(rowIndex, d, loanRow);
     if (!bc.ok) return { success: false, msg: bc.msg };
+    const after = await loanWithBorrower(rowIndex);
+    if (after) {
+      const l = diff(loanSnapshot(loanRow), loanSnapshot(after)), b = diff(beforeBorrower, borrowerSnapshot(after.borrowers));
+      if (l.changed.length || b.changed.length) {
+        await audit({ action: l.changed.some((k) => MONEY_TERM_FIELDS.includes(k)) ? "loan.terms_change" : "loan.update", entity: "loan", entityId: rowIndex, loanId: rowIndex,
+          old: { loan: l.old, borrower: b.old }, neu: { loan: l.neu, borrower: b.neu }, reason: reason || null });
+      }
+    }
     return { success: true };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
-async function deleteBorrower(rowIndex: number /*, email, loanName — kept for signature parity, unused: id is authoritative */) {
+/**
+ * Removes a loan that was entered by mistake. A loan that has ANY payment on record (even a reversed one) can never be deleted:
+ * its history is money records. Such a loan is closed or its payments reversed instead. Needs the admin's own password.
+ */
+async function deleteBorrower(rowIndex: number, confirmPassword?: string, reason?: string) {
   try {
     const loanRow = await loanWithBorrower(rowIndex);
     if (!loanRow) return { success: false, msg: "Loan not found." };
-    const { error } = await db().from("loans").delete().eq("id", rowIndex);   // payments cascade
+    const { data: pays } = await db().from("payments").select("id").eq("loan_id", rowIndex);
+    if (pays && pays.length) return { success: false, msg: `This loan has ${pays.length} payment record${pays.length === 1 ? "" : "s"}, so it can't be deleted. Payment history is kept for good. If a payment was entered by mistake, reverse it on the Payments tab.` };
+    const why = String(reason || "").trim();
+    if (why.length < 5) return { success: false, msg: "Give a short reason for deleting this loan." };
+    const bad = await reauthenticate(getContext().actor, confirmPassword);
+    if (bad) return { success: false, msg: bad };
+    const { error } = await db().from("loans").delete().eq("id", rowIndex);
     if (error) return { success: false, msg: error.message };
+    await audit({ action: "loan.delete", entity: "loan", entityId: rowIndex, loanId: rowIndex, old: { borrower: borrowerSnapshot(loanRow.borrowers), loan: loanSnapshot(loanRow) }, reason: why });
 
     const { count } = await db().from("loans").select("id", { count: "exact", head: true }).eq("borrower_id", loanRow.borrower_id);
     if (!count) {
       const { data: borrower } = await db().from("borrowers").select("email").eq("id", loanRow.borrower_id).maybeSingle();
       await db().from("borrowers").delete().eq("id", loanRow.borrower_id);
-      if (borrower) await db().from("users").delete().eq("email", norm(borrower.email));
+      if (borrower) {
+        const u = await userByEmail(borrower.email);
+        if (u && u.role === "BORROWER") await db().from("users").delete().eq("id", u.id);
+        await audit({ action: "borrower.delete", entity: "borrower", entityId: loanRow.borrower_id, old: borrowerSnapshot(loanRow.borrowers), reason: why });
+      }
     }
     return { success: true };
   } catch (e) { return { success: false, msg: e.message }; }
@@ -817,30 +1099,62 @@ async function staleEmailFor(loanId: number, paidDate: Date) {
   } catch (e) { return null; }
 }
 
+/** Reads "MM/dd/yyyy" strictly (a date that doesn't exist, like 02/30/2026, is refused). Blank means today. */
+function parsePayDate(txt: any): Date | null {
+  const t = String(txt || "").trim();
+  if (!t) return today();
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t);
+  if (!m) return null;
+  const mo = Number(m[1]), da = Number(m[2]), yr = Number(m[3]);
+  const c = new Date(yr, mo - 1, da);
+  if (c.getFullYear() !== yr || c.getMonth() !== mo - 1 || c.getDate() !== da) return null;
+  return c;
+}
+
 async function recordPayment(rowIndex: number, paymentMonth: string, paymentAmount: number, paymentDate: string, receiptNo: string, paymentMethod: string) {
   try {
     const cfg = await getConfig();
     const loanRow = await loanWithBorrower(rowIndex);
     if (!loanRow) return { success: false, msg: "Loan not found." };
 
+    // ---- checks the browser cannot be trusted to do ----
+    const amount = round2(Number(paymentAmount));
+    if (!Number.isFinite(amount) || amount <= 0) return { success: false, msg: "Enter an amount greater than 0." };
+    if (amount > 100_000_000) return { success: false, msg: "That amount is too large." };
+    paymentMonth = String(paymentMonth || "").trim();
+    if (!paymentMonth || paymentMonth.length > 40) return { success: false, msg: "Choose the month this payment is for." };
+    paymentMethod = String(paymentMethod || "").trim().slice(0, 40);
+    receiptNo = String(receiptNo || "").trim();
+    if (receiptNo.length > 60) return { success: false, msg: "The reference number is too long (60 characters at most)." };
+    const paidDate = parsePayDate(paymentDate);
+    if (!paidDate) return { success: false, msg: "Enter the payment date as MM/DD/YYYY, a real date." };
+    if (paidDate.getTime() > today().getTime() + 24 * 3600 * 1000) return { success: false, msg: "The payment date can't be in the future." };
+    paymentAmount = amount;
+
     // A waiver forgives penalties / late fees. It is saved like a payment (so it has a date and shows in the
     // history) but the engine treats it as NOT money: no cash received, no principal/interest/fee paid.
     const waiver = isWaiver({ method: paymentMethod, receiptNo });
     if (waiver) paymentMethod = "Fee/Interest Waiver";
-    const receipt = (receiptNo && receiptNo.trim()) || `${waiver ? "WV" : "RC"}-${Date.now()}`;
-    let paidDate = null;
-    const parts = String(paymentDate || "").split("/");
-    if (parts.length === 3) {
-      const c = new Date(Number(parts[2]), Number(parts[0]) - 1, Number(parts[1]));
-      if (!isNaN(c.getTime())) paidDate = c;
-    }
-    if (!paidDate) paidDate = new Date();
+    const receipt = receiptNo || `${waiver ? "WV" : "RC"}-${Date.now()}`;
 
-    const { error } = await db().from("payments").insert({
-      loan_id: rowIndex, for_month: paymentMonth, amount: Number(paymentAmount),
-      paid_date: fmtDate(paidDate, "yyyy-MM-dd"), receipt_no: receipt, method: paymentMethod || "Cash",
-    });
-    if (error) return { success: false, msg: error.message };
+    // ---- duplicates ----
+    const { data: same } = await db().from("payments").select("*").eq("loan_id", rowIndex);
+    const live = (same || []).filter(isActivePayment);
+    if (receiptNo && live.some((p: any) => String(p.receipt_no || "").toLowerCase() === receiptNo.toLowerCase())) {
+      return { success: false, msg: `Reference "${receiptNo}" is already recorded on this loan. Check the payment history, or use a different reference.` };
+    }
+    const iso = fmtDate(paidDate, "yyyy-MM-dd");
+    // With no reference typed, an identical payment seconds ago is almost certainly a double click. (With a reference, the check above decides.)
+    const recent = !receiptNo && live.find((p: any) => p.for_month === paymentMonth && Number(p.amount) === amount && String(p.paid_date).slice(0, 10) === iso && p.created_at && Date.now() - new Date(p.created_at).getTime() < 120000);
+    if (recent) return { success: false, msg: "The same payment was just recorded a moment ago. Check the payment history before entering it again." };
+
+    const { data: inserted, error } = await db().from("payments").insert({
+      loan_id: rowIndex, for_month: paymentMonth, amount,
+      paid_date: iso, receipt_no: receipt, method: paymentMethod || "Cash",
+    }).select().single();
+    if (error) return { success: false, msg: /duplicate key|payments_receipt_unique/i.test(error.message) ? "That reference is already recorded on this loan." : error.message };
+    await audit({ action: waiver ? "waiver.record" : "payment.record", entity: "payment", entityId: inserted && inserted.id, loanId: rowIndex,
+      neu: { for_month: paymentMonth, amount, paid_date: iso, receipt_no: receipt, method: paymentMethod || "Cash", borrower: loanRow.borrowers.name, loan: loanRow.loan_name } });
 
     const banksById = await allBanksById();
     const penaltyRate = Number(cfg.PENALTY_RATE) || 0;
@@ -891,6 +1205,36 @@ async function recordPayment(rowIndex: number, paymentMonth: string, paymentAmou
       status: fig.statusText, balance: fig.balance, totalPaid: fig.paid, remaining: fig.remaining,
       detail: await loanPayload(loanRow, banksById, penaltyRate, { admin: true }),
     };
+  } catch (e) { return { success: false, msg: e.message }; }
+}
+
+/**
+ * Reverses a payment or waiver that was entered by mistake. Nothing is deleted: the row stays, marked reversed with who/when/why,
+ * and stops counting toward the balance, the schedule, statements and reports. Needs a reason and the admin's own password.
+ */
+async function reversePayment(paymentId: number, reason: string, confirmPassword?: string) {
+  try {
+    const why = String(reason || "").trim();
+    if (why.length < 5) return { success: false, msg: "Give a short reason for reversing this payment." };
+    const bad = await reauthenticate(getContext().actor, confirmPassword);
+    if (bad) return { success: false, msg: bad };
+    const { data: pay } = await db().from("payments").select("*").eq("id", Number(paymentId)).maybeSingle();
+    if (!pay) return { success: false, msg: "Payment not found." };
+    if (!isActivePayment(pay)) return { success: false, msg: "That payment was already reversed." };
+    const loanRow = await loanWithBorrower(pay.loan_id);
+    const actor = getContext().actor || "system";
+    // Claim it with a conditional update so a double click can't reverse it twice.
+    const { data: won, error } = await db().from("payments")
+      .update({ status: "reversed", reversed_at: new Date().toISOString(), reversed_by: actor, reverse_reason: why.slice(0, 500) })
+      .eq("id", pay.id).eq("status", "active").select("id");
+    if (error) return { success: false, msg: /status|reversed/i.test(error.message) ? "Run integrity-phase2.sql in Supabase first, then try again." : error.message };
+    if (!won || !won.length) return { success: false, msg: "That payment was already reversed." };
+    await audit({ action: isWaiver({ method: pay.method, receiptNo: pay.receipt_no }) ? "waiver.reverse" : "payment.reverse", entity: "payment", entityId: pay.id, loanId: pay.loan_id,
+      old: { for_month: pay.for_month, amount: Number(pay.amount), paid_date: pay.paid_date, receipt_no: pay.receipt_no, method: pay.method, status: "active" }, neu: { status: "reversed" }, reason: why });
+    if (!loanRow) return { success: true };
+    const cfg = await getConfig();
+    const banksById = await allBanksById();
+    return { success: true, detail: await loanPayload(loanRow, banksById, Number(cfg.PENALTY_RATE) || 0, { admin: true }) };
   } catch (e) { return { success: false, msg: e.message }; }
 }
 
@@ -1155,7 +1499,7 @@ async function getCollectionHistory() {
     let lifetime = 0, count = 0, first = null, last = null, unlabelled = 0, undated = 0;
 
     let waivedCount = 0, waivedTotal = 0;
-    for (const p of payments || []) {
+    for (const p of (payments || []).filter(isActivePayment)) {
       const amount = Number(p.amount) || 0;
       if (!amount) continue;
       if (isWaiver({ method: p.method, receiptNo: p.receipt_no })) { waivedCount++; waivedTotal += amount; continue; }   // forgiven charges, not money received
@@ -1299,7 +1643,7 @@ async function getEmailLogEntry(id: any) {
     if (!data) return { success: false, msg: "Log entry not found." };
     return {
       success: true, entry: { ...emailLogEntry(data), html: data.body_html || "", bodyStored: !!data.body_html,
-        bodySkipped: data.email_type === "reset_pin" },
+        bodySkipped: data.email_type === "reset_pin" || data.email_type === "reset_link" },
     };
   } catch (e) { return { success: false, msg: e.message }; }
 }
@@ -1321,18 +1665,19 @@ async function auditLoanTerms() {
   return { success: true, count: found.length, loans: found, report };
 }
 async function fixLoanAmortizations() {
-  const audit = await auditLoanTerms();
-  if (!audit.count) return { success: true, fixed: 0, report: "Nothing to fix." };
-  for (const L of audit.loans) await db().from("loans").update({ monthly_amort: L.implied }).eq("id", L.row);
-  return { success: true, fixed: audit.loans.length, report: `Corrected ${audit.loans.length} loan(s).` };
+  const found = await auditLoanTerms();
+  if (!found.count) return { success: true, fixed: 0, report: "Nothing to fix." };
+  for (const L of found.loans) {
+    await db().from("loans").update({ monthly_amort: L.implied }).eq("id", L.row);
+    await audit({ action: "loan.amortization_fix", entity: "loan", entityId: L.row, loanId: L.row, old: { monthly_amort: L.stored }, neu: { monthly_amort: L.implied }, reason: "Amortization did not match total payable" });
+  }
+  return { success: true, fixed: found.loans.length, report: `Corrected ${found.loans.length} loan(s).` };
 }
 
 /* ---------------- emails ---------------- */
 
-/** Re-sending the welcome note cannot show the PIN (only its hash is stored), so it points to the first email
- *  and to Forgot password instead of changing anyone's password. */
-async function sendWelcomeEmail(rowIndex: number) { return sendWelcomeEmailWithPin(rowIndex, null); }
-async function sendWelcomeEmailWithPin(rowIndex: number, pin: string | null) {
+/** Sends the welcome email with the agreement and a fresh one-time link to set a password (earlier links stop working). */
+async function sendWelcomeEmail(rowIndex: number) {
   try {
     const { sendMail } = (require("./mailer") as typeof import("./mailer"));
     const templates = (require("./email-templates") as typeof import("./email-templates"));
@@ -1340,13 +1685,19 @@ async function sendWelcomeEmailWithPin(rowIndex: number, pin: string | null) {
     const cfg = await getConfig();
     const loanRow = await loanWithBorrower(rowIndex);
     if (!loanRow) return "\u274C Loan not found.";
-    const html = templates.welcomeEmail(loanCfg(cfg, loanRow), { name: loanRow.borrowers.name, email: loanRow.borrowers.email, loanName: loanRow.loan_name, pin });
+    let link: string | null = null;
+    const account = await userByEmail(loanRow.borrowers.email);
+    if (account && account.role === "BORROWER" && account.active !== false) {
+      const token = await issueLinkToken(account, "setup", SETUP_LINK_MINUTES);
+      if (token) link = linkFor(cfg, token);
+    }
+    const html = templates.welcomeEmail(loanCfg(cfg, loanRow), { name: loanRow.borrowers.name, email: loanRow.borrowers.email, loanName: loanRow.loan_name, link, hours: SETUP_LINK_MINUTES / 60 });
     const banksById = await allBanksById();
     const bank = loanRow.bank_id ? banksById.get(loanRow.bank_id) : null;
     const pdf = await renderAgreementPdf(loanCfg(cfg, loanRow), loanRow, bank);
     const attachments = [{ filename: `Loan Agreement - ${loanRow.borrowers.name}.pdf`, content: pdf, contentType: "application/pdf" }];
     const res = await sendMail({ to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email || undefined, subject: html.subject, html: html.html, fromName: cfg.COMPANY_NAME, attachments });
-    await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "welcome", subject: html.subject, result: res, html: (pin ? templates.welcomeEmail(loanCfg(cfg, loanRow), { name: loanRow.borrowers.name, email: loanRow.borrowers.email, loanName: loanRow.loan_name, pin: "\u2022\u2022\u2022\u2022" }).html : html.html), attachments });
+    await logEmail({ loanId: rowIndex, borrowerName: loanRow.borrowers.name, to: loanRow.borrowers.email, cc: loanRow.borrowers.cc_email, type: "welcome", subject: html.subject, result: res, html: html.html, attachments });
     return res.success ? `\u2705 Welcome email sent to ${loanRow.borrowers.name}` : `\u274C ${res.msg}`;
   } catch (e) { return `\u274C ${e.message}`; }
 }
@@ -1744,7 +2095,7 @@ async function runMonthlyStatements(opts: any) {
 export {
   getConfig, saveConfig, resetConfigToDefaults,
   setBankCost, getBankList, addBankEntry, updateBankEntry, deleteBankEntry,
-  validateLogin, changeUserPassword, resetPasswordToDefault, auditWeakPasswords, resetWeakPasswords, getUsersList, updateUserAdmin,
+  validateLogin, changeUserPassword, resetPasswordToDefault, completePasswordReset, auditWeakPasswords, resetWeakPasswords, getUsersList, updateUserAdmin, getSecurityStatus,
   getAdminBorrowerList, getAdminBorrowerDetail, getBorrowerData, getBorrowerPersonalDetails, getPortalInfo,
   addNewBorrower, addLoanToExistingBorrower, updateBorrower, deleteBorrower,
   recordPayment, sendPaymentReceipt,
@@ -1756,6 +2107,7 @@ export {
   runDueReminders, runMonthlyStatements,
   getPushStatus, savePushSubscription, removePushSubscription, sendTestPush,
   getProfileRequests, submitProfileRequest, cancelProfileRequest, listProfileRequests, countProfileRequests, decideProfileRequest,
+  reversePayment, getAuditLog,
   getLateFeeNoticeInfo, previewLateFeeNotice, sendLateFeeNotice,
   getAnnouncementAudience, previewAnnouncement, sendAnnouncement,
 };

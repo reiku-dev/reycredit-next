@@ -8,7 +8,7 @@ const tables = {
   banks: [],
   loans: [{ id: 10, borrower_id: 1, loan_name: "Cash", loan_type: "Cash Loan", start_date: "2026-10-05", principal: 1000, terms: 1,
     monthly_rate: 0, processing_fee: 0, total_interest: 0, total_payable: 1000, monthly_amort: 1000, bank_id: null, due_day: 10, closed: false }],
-  payments: [], users: [{ id: 1, email: "j@x.com", password_hash: bcrypt.hashSync("1234", 4), role: "BORROWER" }],
+  payments: [], rate_limits: [], password_resets: [], users: [{ id: 1, email: "j@x.com", password_hash: bcrypt.hashSync("1234", 4), role: "BORROWER" }],
   email_log: [], config: [{ key: "PENALTY_RATE", value: "3" }],
 };
 const fakeDb = makeFakeDb(tables);
@@ -53,11 +53,11 @@ const check = (label, cond, detail) => { console.log((cond ? "PASS " : "FAIL ") 
   const missing = await fns.getEmailLogEntry(9999);
   check("unknown id is a clean failure", missing.success === false);
 
-  // A password reset email carries the new PIN: it must never be stored.
+  // A password reset email carries a live one-time link: it must never be stored.
   await fns.resetPasswordToDefault("j@x.com");
-  const reset = tables.email_log.find((r) => r.email_type === "reset_pin");
+  const reset = tables.email_log.find((r) => r.email_type === "reset_link");
   check("reset email is logged", !!reset);
-  check("reset email body is NOT stored (it holds the PIN)", reset && !reset.body_html);
+  check("reset email body is NOT stored (it holds a live link)", reset && !reset.body_html);
   const resetEntry = await fns.getEmailLogEntry(reset.id);
   check("reset entry says it was skipped on purpose", resetEntry.entry.bodySkipped === true && resetEntry.entry.bodyStored === false);
 

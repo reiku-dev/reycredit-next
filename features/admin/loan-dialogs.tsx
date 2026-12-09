@@ -61,13 +61,14 @@ export function EditLoanSheet({ loan, open, onOpenChange }: { loan: LoanDetail; 
     lateFeeFrom: loan.lateFeeFromISO,
     penaltyRate: loan.penaltyRateOwn === null || loan.penaltyRateOwn === undefined ? "" : String(loan.penaltyRateOwn),
   });
+  const [reason, setReason] = React.useState("");
   React.useEffect(() => {
-    if (open) form.reset(form.formState.defaultValues as never);
+    if (open) { form.reset(form.formState.defaultValues as never); setReason(""); }
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const save = useMutation({
     mutationFn: async (v: Parameters<Parameters<typeof form.handleSubmit>[0]>[0]) => {
-      const res = await rpc("updateBorrower", loan.rowIndex, toServerPayload(v, { includeBankCost: false }));
+      const res = await rpc("updateBorrower", loan.rowIndex, { ...toServerPayload(v, { includeBankCost: false }), reason });
       if (!res.success) throw new Error(res.msg || "Couldn't save the changes.");
     },
     onSuccess: () => {
@@ -88,6 +89,11 @@ export function EditLoanSheet({ loan, open, onOpenChange }: { loan: LoanDetail; 
           </SheetHeader>
           <SheetBody>
             <LoanFormFields form={form} mode="edit" />
+            <div className="mt-5 rounded-lg border bg-muted/30 p-4">
+              <Field label="Reason for the change" htmlFor="edit-reason" hint="Required when you change the amount, terms, rate, fees, penalty or dates. It is saved in the audit log.">
+                <Input id="edit-reason" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={300} placeholder="e.g. Agreed with the borrower on the phone" />
+              </Field>
+            </div>
           </SheetBody>
           <SheetFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -189,9 +195,13 @@ export function BankCostDialog({ loan, open, onOpenChange }: { loan: LoanDetail;
 export function DeleteLoanDialog({ loan, open, onOpenChange }: { loan: LoanDetail; open: boolean; onOpenChange: (o: boolean) => void }) {
   const router = useRouter();
   const refresh = useRefreshLoans();
+  const [reason, setReason] = React.useState("");
+  const [password, setPassword] = React.useState("");
+  React.useEffect(() => { if (!open) { setReason(""); setPassword(""); } }, [open]);
+  const hasPayments = loan.history.length > 0;
   const del = useMutation({
     mutationFn: async () => {
-      const res = await rpc("deleteBorrower", loan.rowIndex);
+      const res = await rpc("deleteBorrower", loan.rowIndex, password, reason);
       if (!res.success) throw new Error(res.msg || "Couldn't delete.");
     },
     onSuccess: () => {
@@ -207,23 +217,71 @@ export function DeleteLoanDialog({ loan, open, onOpenChange }: { loan: LoanDetai
         <AlertDialogHeader>
           <AlertDialogTitle>Delete this loan?</AlertDialogTitle>
           <AlertDialogDescription>
-            This permanently removes <b>{loan.loanName}</b> for {loan.borrowerName} and all of its payments. If it is their only loan, their borrower record and portal login are removed too. This can't be undone.
+            {hasPayments
+              ? <>This loan has payment history, so it can&apos;t be deleted: money records are kept for good. If a payment was entered by mistake, reverse it on the Payments tab.</>
+              : <>This removes <b>{loan.loanName}</b> for {loan.borrowerName}, which has no payments. If it is their only loan, their borrower record and portal login are removed too. A full copy is kept in the audit log.</>}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {hasPayments ? null : (
+          <div className="space-y-3">
+            <Field label="Reason" htmlFor="del-reason"><Input id="del-reason" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={300} placeholder="e.g. Entered by mistake" /></Field>
+            <Field label="Your password (to confirm)" htmlFor="del-pw"><Input id="del-pw" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
+          </div>
+        )}
         <AlertDialogFooter>
-          <AlertDialogCancel>Keep it</AlertDialogCancel>
-          <AlertDialogAction
-            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            onClick={(e) => {
-              e.preventDefault();
-              del.mutate();
-            }}
-          >
-            {del.isPending ? "Deleting…" : "Delete loan"}
-          </AlertDialogAction>
+          <AlertDialogCancel>{hasPayments ? "Close" : "Keep it"}</AlertDialogCancel>
+          {hasPayments ? null : (
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={(e) => {
+                e.preventDefault();
+                del.mutate();
+              }}
+            >
+              {del.isPending ? "Deleting…" : "Delete loan"}
+            </AlertDialogAction>
+          )}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+  );
+}
+
+/** Reverses a payment or waiver entered by mistake. The record is kept, marked reversed, with who and why. */
+export function ReversePaymentDialog({ loan, payment, onClose }: { loan: LoanDetail; payment: LoanDetail["history"][number] | null; onClose: () => void }) {
+  const refresh = useRefreshLoans();
+  const [reason, setReason] = React.useState("");
+  const [password, setPassword] = React.useState("");
+  React.useEffect(() => { if (!payment) { setReason(""); setPassword(""); } }, [payment]);
+  const rev = useMutation({
+    mutationFn: async () => {
+      const res = await rpc("reversePayment", payment!.id as number, reason, password);
+      if (!res.success) throw new Error(res.msg || "Couldn't reverse.");
+    },
+    onSuccess: () => { refresh(loan.rowIndex); toast.success(payment?.waiver ? "Waiver reversed" : "Payment reversed", { description: "The record is kept in the audit log." }); onClose(); },
+    onError: (e: Error) => toast.error("Couldn't reverse", { description: e.message }),
+  });
+  return (
+    <Dialog open={!!payment} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent size="sm">
+        <form onSubmit={(e) => { e.preventDefault(); rev.mutate(); }} className="flex min-h-0 flex-1 flex-col">
+          <DialogHeader>
+            <DialogTitle>Reverse this {payment?.waiver ? "waiver" : "payment"}?</DialogTitle>
+            <DialogDescription>
+              {payment ? <>{payment.month} · <Money value={payment.amount} /> · {payment.date || "no date"}. It stops counting toward the balance, schedule, statements and reports. Nothing is deleted.</> : null}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="space-y-4">
+            <Field label="Reason" htmlFor="rev-reason"><Input id="rev-reason" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={300} placeholder="e.g. Entered twice by mistake" /></Field>
+            <Field label="Your password (to confirm)" htmlFor="rev-pw"><Input id="rev-pw" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
+          </DialogBody>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="submit" variant="destructive" loading={rev.isPending}>Reverse</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 

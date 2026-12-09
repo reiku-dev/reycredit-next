@@ -78,7 +78,7 @@ const fig = (pays) => E.liveLoanFigures(loan, pays, 3);
 
 (async function flow() {
   const form = { name: "Glenn Avellano", email: "glenn@x.com", contact: "0917", idNum: "ID1", address: "Rizal", ccEmail: "",
-    loanName: "Credit-To-Cash (80k)", loanType: "Cash Loan", principal: 1800, rate: 3, terms: 2, fee: 0, startDate: "2026-09-20", dueDay: 8, partner: "",
+    loanName: "Credit-To-Cash (80k)", loanType: "Cash Loan", principal: 1800, rate: 5.5555556, terms: 2, fee: 0, startDate: "2026-09-20", dueDay: 8, partner: "",
     totalInterest: 200, totalPayable: 2000, monthlyAmort: 1000, lateFee: 200, lateFeeFrom: "" };
   const add = await fns.addNewBorrower(form);
   const id = add.rowIndex;

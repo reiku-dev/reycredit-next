@@ -15,9 +15,10 @@ SHOTS = sys.argv[sys.argv.index("--shots") + 1] if "--shots" in sys.argv else No
 if SHOTS: os.makedirs(SHOTS, exist_ok=True)
 
 env = {**os.environ, "SESSION_SECRET": SECRET}
+app_env = {**env, "SUPABASE_URL": f"http://127.0.0.1:{MOCK}", "SUPABASE_SERVICE_ROLE_KEY": "test-key"}   # the app server checks sessions against the mock's users table
 procs = [
     subprocess.Popen(["npx", "tsx", "tests/browser/mock-backend.js", str(MOCK)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
-    subprocess.Popen(["npx", "next", "start", "-p", str(APP)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
+    subprocess.Popen(["npx", "next", "start", "-p", str(APP)], cwd=ROOT, env=app_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
 ]
 def wait(url):
     for _ in range(120):
@@ -94,8 +95,19 @@ try:
         page.click("button:has-text('Sign in')"); page.wait_for_selector("text=don't match")
         check("wrong password shows a friendly error", True)
         page.click("text=Forgot your password?"); page.wait_for_selector("text=Reset your password")
-        page.fill("#fg-email", "maria@example.com"); page.click("button:has-text('Send PIN')"); page.wait_for_selector("text=new PIN is on its way")
+        page.fill("#fg-email", "maria@example.com"); page.click("button:has-text('Send link')"); page.wait_for_selector("text=reset link is on its way")
         check("forgot password dialog confirms without revealing whether the account exists", True)
+        page.goto(base + "/reset")
+        page.wait_for_selector("text=This link isn")
+        check("the reset page without a link token says so and offers sign-in", page.locator("text=Back to sign in").count() >= 1)
+        page.goto("about:blank"); page.goto(base + "/reset#t=abcdefghijklmnopqrstuvwxyz0123456789")
+        page.wait_for_selector("#rp1")
+        check("the token is taken out of the address bar", "#t=" not in page.url and "abcdefghij" not in page.url)
+        page.fill("#rp1", "short"); page.fill("#rp2", "short"); page.click("button:has-text('Save password')")
+        page.wait_for_selector("text=Use at least 8 characters.")
+        page.fill("#rp1", "Sunrise-pass-42"); page.fill("#rp2", "Sunrise-pass-42"); page.click("button:has-text('Save password')")
+        page.wait_for_selector("text=not valid any more")
+        check("a made-up or used link is refused with a plain message", True)
         ctx.close()
 
         # signed-out visitors are sent to sign in; wrong role is bounced
@@ -144,6 +156,25 @@ try:
         page.wait_for_selector("[role=dialog]", state="detached")
         page.click("button[role=tab]:has-text('Payments')"); page.wait_for_selector("text=UI-TEST-1")
         check("a recorded payment appears in the history, and the dialog closed", True)
+
+        # reverse it (nothing is deleted; needs a reason and the admin's password)
+        row = page.locator("tr:has-text('UI-TEST-1')")
+        row.locator("button[aria-label='Reverse this payment']").click(); page.wait_for_selector("text=Reverse this payment?")
+        page.fill("#rev-reason", "Entered by mistake"); page.fill("#rev-pw", "wrong-password")
+        page.click("[role=dialog] button[type=submit]"); page.wait_for_selector("text=Couldn't reverse")
+        check("reversing with a wrong password is refused", page.locator("tr:has-text('UI-TEST-1')").count() == 1)
+        page.fill("#rev-pw", "admin-pass-1")
+        page.click("[role=dialog] button[type=submit]"); page.wait_for_selector("text=Payment reversed")
+        page.wait_for_selector("[role=dialog]", state="detached")
+        page.wait_for_function("document.body.innerText.indexOf('UI-TEST-1') === -1")
+        check("a reversed payment leaves the history", True)
+        page.goto(base + "/admin/audit"); page.wait_for_selector("text=Audit log")
+        page.wait_for_selector("text=payment reverse")
+        body = page.inner_text("body")
+        check("the audit log shows the payment and its reversal with the reason", "payment record" in body and "payment reverse" in body and "Entered by mistake" in body)
+        page.fill("input[aria-label='Search the audit log']", "UI-TEST-1"); page.wait_for_timeout(800)
+        check("the audit log can be searched", page.locator("tbody tr").count() >= 1)
+        page.go_back()
 
         # edit loan sheet + bank cost
         page.click("button[aria-label='More actions']"); page.click("text=Edit loan"); page.wait_for_selector("text=What the borrower will pay")

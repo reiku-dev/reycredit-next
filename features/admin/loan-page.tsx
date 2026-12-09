@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  AlertTriangle, ArrowLeft, Banknote, Bell, CalendarClock, FileText, Lock, Mail, MailPlus, MoreHorizontal, Pencil, Receipt, Send, Trash2,
+  AlertTriangle, ArrowLeft, Banknote, Bell, CalendarClock, FileText, Lock, Mail, MailPlus, MoreHorizontal, Pencil, Receipt, Send, Trash2, Undo2,
 } from "lucide-react";
 import type { LoanDetail } from "@/lib/functions";
 import { Alert } from "@/components/ui/alert";
@@ -18,7 +18,7 @@ import { Avatar, CardSkeleton, EmptyState, ErrorState, KeyValue, Money, SectionC
 import { isClosed, money, plural, progressOf } from "@/lib/client/format";
 import { useBillingSchedule, useLoanDetail, useRefreshLoans } from "@/lib/client/queries";
 import { rpc } from "@/lib/client/rpc";
-import { BankCostDialog, DeleteLoanDialog, DocumentDialog, EditLoanSheet, PaymentDialog } from "./loan-dialogs";
+import { BankCostDialog, DeleteLoanDialog, DocumentDialog, EditLoanSheet, PaymentDialog, ReversePaymentDialog } from "./loan-dialogs";
 import { ScoreCard } from "./score-card";
 
 type EmailAction = "sendMonthlyStatement" | "sendDueDateReminder" | "sendNewLoanNotification" | "sendWelcomeEmail";
@@ -369,6 +369,7 @@ function ScheduleTab({ row }: { row: number }) {
 /* ---------------- Payments ---------------- */
 
 function PaymentsTab({ loan }: { loan: LoanDetail }) {
+  const [reversing, setReversing] = React.useState<LoanDetail["history"][number] | null>(null);
   const send = useMutation({
     mutationFn: async (h: LoanDetail["history"][number]) => {
       const res = await rpc("sendPaymentReceipt", loan.rowIndex, h.month, h.amount, h.date, h.receiptNo, h.waiver ? "Fee/Interest Waiver" : "");
@@ -396,7 +397,7 @@ function PaymentsTab({ loan }: { loan: LoanDetail }) {
             <TableHead>Reference</TableHead>
             <TableHead className="text-right">Amount</TableHead>
             <TableHead className="text-right">Applied to</TableHead>
-            <TableHead className="w-10" />
+            <TableHead className="w-20" />
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -421,14 +422,22 @@ function PaymentsTab({ loan }: { loan: LoanDetail }) {
                 )}
               </TableCell>
               <TableCell>
-                <Button variant="ghost" size="icon-sm" aria-label="Email receipt again" title="Email receipt again" onClick={() => send.mutate(h)} disabled={send.isPending}>
-                  <Mail />
-                </Button>
+                <div className="flex justify-end gap-1">
+                  <Button variant="ghost" size="icon-sm" aria-label="Email receipt again" title="Email receipt again" onClick={() => send.mutate(h)} disabled={send.isPending}>
+                    <Mail />
+                  </Button>
+                  {h.id ? (
+                    <Button variant="ghost" size="icon-sm" aria-label="Reverse this payment" title="Reverse (entered by mistake)" onClick={() => setReversing(h)}>
+                      <Undo2 />
+                    </Button>
+                  ) : null}
+                </div>
               </TableCell>
             </TableRow>
           ))}
         </TableBody>
       </Table>
+      <ReversePaymentDialog loan={loan} payment={reversing} onClose={() => setReversing(null)} />
     </SectionCard>
   );
 }

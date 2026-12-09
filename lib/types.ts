@@ -15,6 +15,7 @@ export interface BankRule {
 
 /** A recorded payment as the engine sees it. */
 export interface EnginePayment {
+  id?: number;
   month: string;
   amount: number;
   date: Date | null;

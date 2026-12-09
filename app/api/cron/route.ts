@@ -10,6 +10,7 @@
  * entries and how often; individual jobs stay callable for manual runs.
  */
 import * as functions from "../../../lib/functions";
+import { purgeSecurityRows } from "../../../lib/security";
 
 export const maxDuration = 60;
 export const fetchCache = "force-no-store"; // never serve DB reads from the Next.js Data Cache
@@ -32,6 +33,7 @@ export async function GET(req: any) {
   try {
     if (job === "due-reminders" || job === "all") out.reminders = await functions.runDueReminders(opts);
     if (job === "monthly-statements" || job === "all") out.statements = await functions.runMonthlyStatements(opts);
+    if (job === "all") { await purgeSecurityRows(); out.security = "old limiter rows and reset tokens cleaned"; }
     if (!out.reminders && !out.statements) return Response.json({ error: "Unknown job. Use ?job=all|due-reminders|monthly-statements" }, { status: 400 });
     return Response.json(out);
   } catch (e) {

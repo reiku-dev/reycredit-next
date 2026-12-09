@@ -77,7 +77,7 @@ const check = (label, cond, detail) => { console.log((cond ? "PASS " : "FAIL ") 
   check("setBankCost on an existing loan succeeds and returns the refreshed detail with the profit", sb.success && sb.detail.profit.hasBankCost && sb.detail.profit.bankTotal === 8800, JSON.stringify(sb).slice(0, 200));
   check("...and changes nothing else about the loan (terms, totals, amortization, late fee)", strip(t.loans[1]) === before && Number(t.loans[1].bank_monthly) === 2200);
   check("...and no payment was touched", JSON.stringify(t.payments) === payBefore);
-  const up = await fns.updateBorrower(1, { name: "Ally", email: "ally@x.com", contact: "", idNum: "", address: "", ccEmail: "", loanName: "Cash", loanType: "Cash Loan", principal: 8000, rate: 5, terms: 4, fee: 0, startDate: "2026-07-20", dueDay: 8, partner: "BPI", totalInterest: 2000, totalPayable: 10000, monthlyAmort: 2500, lateFee: 200, lateFeeFrom: "" });
+  const up = await fns.updateBorrower(1, { name: "Ally", email: "ally@x.com", contact: "", idNum: "", address: "", ccEmail: "", loanName: "Cash", loanType: "Cash Loan", principal: 8000, rate: 5, terms: 4, fee: 0, startDate: "2026-07-20", dueDay: 8, partner: "BPI", totalInterest: 1600, totalPayable: 9600, monthlyAmort: 2400, lateFee: 200, lateFeeFrom: "" });
   check("editing a loan from a form with no bank fields keeps the saved bank cost", up.success && Number(t.loans[0].bank_monthly) === 2300 && Number(t.loans[0].bank_fee) === 100 && Number(t.loans[0].bank_terms) === 4, JSON.stringify([up.msg, t.loans[0].bank_monthly]));
   const rm = await fns.setBankCost(2, 0, 0, 0);
   check("entering zeros removes the bank cost", rm.success && rm.detail.profit.hasBankCost === false);
