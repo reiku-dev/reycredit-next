@@ -202,8 +202,8 @@ function OverviewTab({ loan }: { loan: LoanDetail }) {
         <SectionCard title="Loan terms">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <Tile label="Amount borrowed" value={<Money value={loan.originalAmount} />} />
-            <Tile label="Interest" value={loan.monthlyRate} hint={`per month (${loan.effectiveRate} a year)`} />
-            <Tile label="Term" value={plural(loan.terms, "month")} hint={`started ${loan.startDate}`} />
+            <Tile label="Interest" value={loan.monthlyRate} hint={loan.termDays ? `flat, for the whole ${loan.termDays}-day term` : `per month (${loan.effectiveRate} a year)`} />
+            <Tile label="Term" value={loan.termDays ? plural(loan.termDays, "day") : plural(loan.terms, "month")} hint={loan.termDays ? `one payment · started ${loan.startDate}` : `started ${loan.startDate}`} />
             <Tile label="Total interest" value={<Money value={loan.totalInterest} />} />
             <Tile label="Processing fee" value={<Money value={loan.processingFee} />} hint="billed once" />
             <Tile label="Total payable" value={<Money value={loan.totalPayable} />} tone="primary" />
@@ -212,13 +212,13 @@ function OverviewTab({ loan }: { loan: LoanDetail }) {
             <KeyValue
               rows={[
                 { label: "Loan type", value: loan.loanType },
-                { label: "Monthly amortization", value: <Money value={loan.monthlyAmort} /> },
+                { label: loan.termDays ? "Amount due (one payment)" : "Monthly amortization", value: <Money value={loan.termDays ? loan.totalPayable : loan.monthlyAmort} /> },
                 { label: "Bank / partner", value: loan.partner || "None" },
               ]}
             />
             <KeyValue
               rows={[
-                { label: "Due day", value: `Day ${loan.dueDay} of the month` },
+                { label: loan.termDays ? "Due date" : "Due day", value: loan.termDays ? (loan.nextDueDate || "Paid") : `Day ${loan.dueDay} of the month` },
                 { label: "Late penalty", value: `${loan.penaltyRate}% per month${loan.penaltyRateOwn === null ? " (company default)" : ""}` },
                 { label: "Late payment fee", value: loan.lateFee ? <Money value={loan.lateFee} /> : "None" },
                 { label: "Late fee starts", value: loan.lateFeeFromISO || "Every cycle", hide: !loan.lateFee },
@@ -293,7 +293,7 @@ function OverviewTab({ loan }: { loan: LoanDetail }) {
           <SectionCard title="Next bill" description={`Due ${next.dueDate}${next.isOverdue ? " (past due)" : ""}`}>
             <KeyValue
               rows={[
-                { label: "Monthly amortization", value: <Money value={next.baseAmort} />, hide: !(next.baseAmort > 0) },
+                { label: loan.termDays ? "Amount due" : "Monthly amortization", value: <Money value={next.baseAmort} />, hide: !(next.baseAmort > 0) },
                 { label: "Processing fee", value: <Money value={next.feeAmount} />, hide: !next.hasFee },
                 { label: next.isPastTerm ? "Unpaid balance past the term" : "Overdue from before", value: <Money value={next.overdueAmount} className="text-destructive" />, hide: !(next.overdueAmount > 0) },
                 { label: "Paid toward this bill", value: <Money value={next.paidSoFar} />, hide: !(next.paidSoFar > 0) },

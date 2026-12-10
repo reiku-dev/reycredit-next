@@ -11,7 +11,7 @@ import { hashPassword, verifyPassword } from "./auth";
 import { getContext } from "./context";
 import { siteUrl } from "./site";
 import { audit, diff } from "./audit";
-import { loanPreview } from "./loan-math";
+import { dueAfterDays, MAX_TERM_DAYS, termText, loanPreview } from "./loan-math";
 import { RULES, checkPassword, hashToken, limitClear, limitHit, limitStatus, newToken, securityReady } from "./security";
 import { notifyBorrower as pushToDevices, pushConfigured, vapidPublicKey, saveSubscription, removeSubscription, subscriptionState, type PushPayload } from "./push";
 import {
@@ -1429,7 +1429,17 @@ function toEngineLoan(loanRow: LoanRow, banksById: Map<number, BankInfo>): Engin
     lateFee: Number(loanRow.late_fee) || 0,
     lateFeeFrom: loanRow.late_fee_from ? new Date(loanRow.late_fee_from) : null,
     penaltyRate: ownPenaltyRate(loanRow),
+    fixedFirstDue: shortTermDue(loanRow),
   };
+}
+
+/** A short-term loan's one due date (start date + term_days), as a local date. null for monthly loans. */
+function shortTermDue(loanRow: { start_date: string; term_days?: number | null }): Date | null {
+  const days = Number(loanRow.term_days) || 0;
+  if (days <= 0) return null;
+  const iso = dueAfterDays(String(loanRow.start_date).slice(0, 10), days);
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(y, m - 1, d);
 }
 
 /** A reversed payment is kept in the table (with who/when/why) but never counts toward anything. */
@@ -1481,6 +1491,7 @@ async function loanPayload(loanRow: LoanWithBorrower, banksById: Map<number, Ban
     loanName: loanRow.loan_name, loanType: loanRow.loan_type || (loanRow.loan_name.toLowerCase().includes("cash") ? "Cash Loan" : "Item Loan"),
     startDate: fmtDate(loanRow.start_date, "MMMM dd, yyyy"), startDateISO: fmtDate(loanRow.start_date, "yyyy-MM-dd"),
     totalPayable: Number(loanRow.total_payable), originalAmount: Number(loanRow.principal), terms: Number(loanRow.terms),
+    termDays: Number(loanRow.term_days) || 0, termText: termText(Number(loanRow.terms), loanRow.term_days),
     effectiveMonthlyRate: effectiveMonthlyRate(Number(loanRow.principal), Number(loanRow.monthly_amort), Number(loanRow.terms), Number(loanRow.processing_fee) || 0),
     effectiveAnnualRate: annualFromMonthly(effectiveMonthlyRate(Number(loanRow.principal), Number(loanRow.monthly_amort), Number(loanRow.terms), Number(loanRow.processing_fee) || 0)),
     monthlyRate: `${Number(loanRow.monthly_rate).toFixed(2)}%`, effectiveRate: `${(Number(loanRow.monthly_rate) * 12).toFixed(2)}%`,
@@ -1773,6 +1784,9 @@ function validateLoanInput(d: any, { needBorrower }: { needBorrower: boolean }):
   if (!(rate >= 0) || rate > 100) return { ok: false, msg: "The monthly rate must be from 0 to 100." };
   if (!(fee >= 0) || fee > principal) return { ok: false, msg: "The processing fee can't be negative or more than the amount borrowed." };
   if (!/^\d{4}-\d{2}-\d{2}/.test(String(d.startDate || "")) || isNaN(new Date(String(d.startDate).slice(0, 10) + "T00:00:00Z").getTime())) return { ok: false, msg: "Choose a valid start date." };
+  const td = termDaysOf(d);
+  if (td === -1) return { ok: false, msg: `A short-term loan is paid back after 1 to ${MAX_TERM_DAYS} days.` };
+  if (td && terms !== 1) return { ok: false, msg: "A short-term loan has a single payment (terms = 1)." };
   const due = Number(d.dueDay);
   if (d.dueDay !== undefined && d.dueDay !== "" && d.dueDay !== 0 && !(Number.isInteger(due) && due >= 1 && due <= 31)) return { ok: false, msg: "The due day must be from 1 to 31." };
   for (const k of ["lateFee"]) if (d[k] !== undefined && d[k] !== "" && !(Number(d[k]) >= 0)) return { ok: false, msg: "The late fee can't be negative." };
@@ -1783,6 +1797,27 @@ function validateLoanInput(d: any, { needBorrower }: { needBorrower: boolean }):
     return { ok: false, msg: "The totals don't match the loan terms. Refresh the form and try again." };
   }
   return { ok: true };
+}
+
+/** The short-term length from a form: 0 = monthly loan, 1..31 = days, -1 = invalid. */
+function termDaysOf(d: any): number {
+  const v = d ? d.termDays : undefined;
+  if (v === undefined || v === null || v === "" || Number(v) === 0) return 0;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_TERM_DAYS ? n : -1;
+}
+/** Whether the database has loans.term_days (shortterm-loans.sql). */
+async function termDaysReady(): Promise<boolean> {
+  try { const { error } = await db().from("loans").select("term_days").limit(1); return !error; } catch (e) { return false; }
+}
+const TERM_DAYS_SQL_MSG = "Short-term loans aren't set up yet. Run shortterm-loans.sql in Supabase, then save again.";
+/** Saves (or clears) a loan's short-term days. Only touches the column when there is something to say. */
+async function saveTermDays(loanId: number, d: any, existingRow: LoanRow | null) {
+  const td = termDaysOf(d);
+  const had = existingRow ? Number(existingRow.term_days) || 0 : 0;
+  if (!td && !had) return { ok: true };
+  const { error } = await db().from("loans").update({ term_days: td || null }).eq("id", loanId);
+  return error ? { ok: false, msg: /term_days/i.test(error.message) ? TERM_DAYS_SQL_MSG : error.message } : { ok: true };
 }
 
 function loanFieldsFromForm(d: any, bankId: number | null, dueDay: number) {
@@ -1882,6 +1917,7 @@ async function addNewBorrower(d: any) {
   try {
     const v = validateLoanInput(d, { needBorrower: true });
     if (!v.ok) return { success: false, msg: v.msg };
+    if (termDaysOf(d) && !(await termDaysReady())) return { success: false, msg: TERM_DAYS_SQL_MSG };
     const email = norm(d.email);
     const { data: existing } = await db().from("borrowers").select("id").eq("email", email).maybeSingle();
     if (existing) return { success: false, msg: "That email already has a loan on file. Use \u201CAdd loan\u201D instead." };
@@ -1899,6 +1935,8 @@ async function addNewBorrower(d: any) {
       borrower_id: borrower.id, ...loanFieldsFromForm(d, bankId, dueDay),
     }).select().single();
     if (lErr) return { success: false, msg: lErr.message };
+    const td = await saveTermDays(loan.id, d, null);   // before anything is emailed, so the agreement shows the right due date
+    if (!td.ok) return { success: false, msg: td.msg };
     const lf = await saveLateFee(loan.id, d, null);   // before the welcome email, so its agreement shows the fee
     const pr = await savePenaltyRate(loan.id, d, null);
     const bc = await saveBankCost(loan.id, d, null);
@@ -1924,11 +1962,14 @@ async function addLoanToExistingBorrower(d: any) {
     const { data: dupe } = await db().from("loans").select("id").eq("borrower_id", borrower.id).eq("loan_name", d.loanName || d.loanType).maybeSingle();
     if (dupe) return { success: false, msg: `This borrower already has a loan named \u201C${d.loanName || d.loanType}\u201D. Give the new one a different name.` };
 
+    if (termDaysOf(d) && !(await termDaysReady())) return { success: false, msg: TERM_DAYS_SQL_MSG };
     const { bankId, dueDay } = await resolveBank(d.partner || d.bank);
     const { data: loan, error } = await db().from("loans").insert({
       borrower_id: borrower.id, ...loanFieldsFromForm(d, bankId, dueDay),
     }).select().single();
     if (error) return { success: false, msg: error.message };
+    const tdr = await saveTermDays(loan.id, d, null);
+    if (!tdr.ok) return { success: false, msg: tdr.msg };
     const lf = await saveLateFee(loan.id, d, null);   // before the notice, so the agreement it attaches shows the fee
     const pr = await savePenaltyRate(loan.id, d, null);
     const bc = await saveBankCost(loan.id, d, null);
@@ -1941,10 +1982,10 @@ async function addLoanToExistingBorrower(d: any) {
 }
 
 /** The loan columns worth recording in the audit log (no joins, no timestamps). */
-const LOAN_AUDIT_FIELDS = ["loan_name", "loan_type", "start_date", "principal", "terms", "monthly_rate", "processing_fee", "total_interest", "total_payable", "monthly_amort", "bank_id", "due_day", "late_fee", "late_fee_from", "penalty_rate", "bank_monthly", "bank_fee", "bank_terms", "closed"];
+const LOAN_AUDIT_FIELDS = ["loan_name", "loan_type", "start_date", "principal", "terms", "monthly_rate", "processing_fee", "total_interest", "total_payable", "monthly_amort", "bank_id", "due_day", "term_days", "late_fee", "late_fee_from", "penalty_rate", "bank_monthly", "bank_fee", "bank_terms", "closed"];
 const BORROWER_AUDIT_FIELDS = ["name", "email", "contact", "address", "valid_id", "cc_email"];
 /** Terms that change what a borrower owes or when: changing any of them needs a written reason. */
-const MONEY_TERM_FIELDS = ["principal", "terms", "monthly_rate", "processing_fee", "penalty_rate", "late_fee", "late_fee_from", "start_date", "due_day"];
+const MONEY_TERM_FIELDS = ["principal", "terms", "term_days", "monthly_rate", "processing_fee", "penalty_rate", "late_fee", "late_fee_from", "start_date", "due_day"];
 function loanSnapshot(row: any) {
   const o: Record<string, any> = {};
   for (const k of LOAN_AUDIT_FIELDS) if (row && row[k] !== undefined) o[k] = row[k];
@@ -1965,9 +2006,11 @@ async function updateBorrower(rowIndex: number, d: any) {
     // What the borrower owes or when they owe it is changing: a written reason is required and goes in the audit log.
     const plan = diff(loanSnapshot(loanRow), { ...loanSnapshot(loanRow), ...loanFieldsFromForm(d, null, 0), bank_id: undefined, due_day: Number(d.dueDay) || loanRow.due_day,
       late_fee: d.lateFee === undefined ? loanRow.late_fee : Math.max(0, round2(d.lateFee)),
-      penalty_rate: d.penaltyRate === undefined ? loanRow.penalty_rate : (String(d.penaltyRate).trim() === "" ? null : round2(d.penaltyRate)) }, MONEY_TERM_FIELDS);
+      penalty_rate: d.penaltyRate === undefined ? loanRow.penalty_rate : (String(d.penaltyRate).trim() === "" ? null : round2(d.penaltyRate)),
+      ...(loanRow.term_days !== undefined || termDaysOf(d) ? { term_days: termDaysOf(d) || null } : {}) }, MONEY_TERM_FIELDS);
     const reason = String(d.reason || "").trim();
     if (plan.changed.length && reason.length < 5) return { success: false, msg: `Give a short reason for changing ${plan.changed.map((k) => k.replace(/_/g, " ")).join(", ")}.` };
+    if (termDaysOf(d) && !(await termDaysReady())) return { success: false, msg: TERM_DAYS_SQL_MSG };
     const beforeBorrower = borrowerSnapshot(loanRow.borrowers);
     const { bankId, dueDay } = await resolveBank(d.partner || d.bank);
 
@@ -1986,6 +2029,8 @@ async function updateBorrower(rowIndex: number, d: any) {
 
     const { error: lErr } = await db().from("loans").update(loanFieldsFromForm(d, bankId, dueDay)).eq("id", rowIndex);
     if (lErr) return { success: false, msg: lErr.message };
+    const tdu = await saveTermDays(rowIndex, d, loanRow);
+    if (!tdu.ok) return { success: false, msg: tdu.msg };
     const lf = await saveLateFee(rowIndex, d, loanRow);
     if (!lf.ok) return { success: false, msg: lf.msg };
     const pr = await savePenaltyRate(rowIndex, d, loanRow);
@@ -2687,7 +2732,7 @@ async function sendNewLoanNotification(rowIndex: number) {
     const html = templates.newLoanEmail(loanCfg(cfg, loanRow), {
       name: loanRow.borrowers.name, loanName: loanRow.loan_name, principal: loanRow.principal,
       monthlyRate: `${Number(loanRow.monthly_rate).toFixed(2)}%`, fee: loanRow.processing_fee,
-      totalInterest: loanRow.total_interest, totalPayable: loanRow.total_payable, terms: loanRow.terms,
+      totalInterest: loanRow.total_interest, totalPayable: loanRow.total_payable, terms: loanRow.terms, termDays: Number(loanRow.term_days) || 0,
       monthlyAmort: loanRow.monthly_amort, dueDateStr: next ? next.dueDate : fmtDate(built.firstDue, "MMMM dd, yyyy"),
       lateFee: Number(loanRow.late_fee) || 0,
     });

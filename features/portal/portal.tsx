@@ -248,7 +248,7 @@ function LoanCard({ loan, email }: { loan: LoanDetail; email: string }) {
           </div>
           <KeyValue
             rows={[
-              { label: "Monthly amortization", value: <Money value={next.baseAmort} />, hide: !(next.baseAmort > 0) },
+              { label: loan.termDays ? "Amount due" : "Monthly amortization", value: <Money value={next.baseAmort} />, hide: !(next.baseAmort > 0) },
               { label: "Processing fee", value: <Money value={next.feeAmount} />, hide: !next.hasFee },
               { label: next.isPastTerm ? "Unpaid balance past the term" : "Overdue from before", value: <Money value={next.overdueAmount} className="text-destructive" />, hide: !(next.overdueAmount > 0) },
               { label: "Already paid toward this bill", value: <Money value={next.paidSoFar} />, hide: !(next.paidSoFar > 0) },
@@ -274,14 +274,14 @@ function LoanCard({ loan, email }: { loan: LoanDetail; email: string }) {
           <div className="grid gap-x-10 sm:grid-cols-2">
             <KeyValue rows={[
               { label: "Amount borrowed", value: <Money value={loan.originalAmount} /> },
-              { label: "Interest", value: `${loan.monthlyRate} per month, flat` },
+              { label: "Interest", value: loan.termDays ? `${loan.monthlyRate} for the whole ${loan.termDays}-day term, flat` : `${loan.monthlyRate} per month, flat` },
               { label: "Effective interest rate", value: `${loan.effectiveMonthlyRate}% a month (about ${loan.effectiveAnnualRate}% a year)`, hide: !loan.effectiveMonthlyRate },
-              { label: "Term", value: plural(loan.terms, "month") },
+              { label: "Term", value: loan.termDays ? `${plural(loan.termDays, "day")}, one payment` : plural(loan.terms, "month") },
               { label: "Processing fee", value: <Money value={loan.processingFee} />, hide: !loan.processingFee },
             ]} />
             <KeyValue rows={[
               { label: "Total payable", value: <Money value={loan.totalPayable} /> },
-              { label: "Monthly amortization", value: <Money value={loan.monthlyAmort} /> },
+              { label: loan.termDays ? "Amount due" : "Monthly amortization", value: <Money value={loan.termDays ? loan.totalPayable : loan.monthlyAmort} /> },
               { label: "Due every", value: `Day ${loan.dueDay}` },
               { label: "Late payment penalty", value: loan.penaltyRateOwn != null ? `${loan.penaltyRate}% of what is unpaid on each due date` : `${loan.penaltyRate}% of the bill, once, if it is not paid by its due date`, hide: !loan.penaltyRate },
               { label: "Late payment fee", value: <Money value={loan.lateFee} />, hide: !loan.lateFee },

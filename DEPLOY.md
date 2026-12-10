@@ -158,3 +158,5 @@ Run `notifications-phase4.sql` (after the Phase 1-3 files) for borrower notifica
 Run `reconciliation-phase5.sql` (after the Phase 1-4 files) for borrower payment reports and Verify payments. See `AUDIT.md` §13.
 
 Phase 6 needs no SQL. Domain, redirects and backups: `AUDIT.md` §7, §8, §14 and `BACKUP.md`.
+
+Short-term loans: run `shortterm-loans.sql` once. See `AUDIT.md` §16.

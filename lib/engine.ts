@@ -171,13 +171,15 @@ function buildSchedule(loan: EngineLoan, payments: EnginePayment[], penaltyRateP
   const penaltyFrom = loan.penaltyFrom === null ? null : day0(loan.penaltyFrom || defaultPenaltyFrom());
   const now = today();
 
-  let firstDue = firstDueDate(loan.startDate, bank, loan.dueDay);
+  // A short-term loan has one fixed due date (start + N days); every other loan follows the bank / due-day rules.
+  const fixedDue = loan.fixedFirstDue ? day0(loan.fixedFirstDue) : null;
+  let firstDue = fixedDue || firstDueDate(loan.startDate, bank, loan.dueDay);
 
   // If a payment is labelled for a month earlier than the bank rule implies,
   // the first bill really was earlier — otherwise that payment has nowhere
-  // to land and quietly distorts the ledger.
+  // to land and quietly distorts the ledger. (Not for a fixed due date: that date is in the agreement.)
   let earliest: Date | null = null;
-  for (const p of payments) {
+  for (const p of fixedDue ? [] : payments) {
     const pk = monthKeyFrom(p.month);
     if (!pk) continue;
     const candidate = day0(new Date(pk.year, pk.month, firstDue.getDate()));
@@ -241,6 +243,12 @@ function buildSchedule(loan: EngineLoan, payments: EnginePayment[], penaltyRateP
       if (!matched && isFirstMonth && !monthKeyFrom(p.month)) {
         const pd = p.date ? day0(p.date) : null;
         if (pd && pd <= firstDue) matched = true;
+      }
+      // A short-term loan has a single bill: money labelled for its month or any earlier month belongs to it
+      // (e.g. started Dec 20, due Jan 4, paid and labelled "December").
+      if (!matched && isFirstMonth && fixedDue) {
+        const mk = monthKeyFrom(p.month);
+        if (mk && mk.year * 12 + mk.month <= dueDate.getFullYear() * 12 + dueDate.getMonth()) matched = true;
       }
       if (!matched) continue;
       total += Number(p.amount) || 0;

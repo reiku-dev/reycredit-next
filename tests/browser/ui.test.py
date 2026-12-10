@@ -202,6 +202,28 @@ try:
             ctx.close()
 
 
+        # ---- short-term loan: one payment after a few days ----
+        ctx, page = session(admin_cookie, 1366, 1000)
+        page.goto(base + "/admin/borrowers/new"); page.wait_for_selector("text=What the borrower will pay", timeout=15000)
+        page.fill("#lf-name", "Sam Shortterm"); page.fill("#lf-email", "sam.short@example.com"); page.fill("#lf-loan", "Quick cash 10K")
+        page.fill("#lf-principal", "10000")
+        page.click("[data-testid=lf-repayment]"); page.click("[role=option]:has-text('Short-term')")
+        page.wait_for_selector("#lf-days")
+        check("short-term hides the months field and asks for days", page.locator("#lf-terms").count() == 0)
+        page.fill("#lf-days", "15"); page.fill("#lf-rate", "10"); page.fill("#lf-fee", "0")
+        page.wait_for_selector("text=One payment, due")
+        txt = page.inner_text("body")
+        check("the preview shows one payment of 11,000 and the 20%-a-month equivalent", "₱11,000.00" in txt and "20% a month" in txt, txt[-500:])
+        check("it warns that this is above the SEC 6%-a-month ceiling for small loans", page.locator("[data-testid=sec-cap-warning]").count() == 1)
+        shot(page, "31-short-term-form")
+        page.click("button:has-text('Save borrower')")
+        page.wait_for_selector("button:has-text('Open loan')", timeout=20000); page.click("button:has-text('Open loan')")
+        page.wait_for_url(lambda u: "/admin/loans/" in u, timeout=20000); page.wait_for_selector("text=Quick cash 10K", timeout=15000)
+        body = page.inner_text("body")
+        check("the loan page shows a 15-day term with one payment", "15 days" in body and "one payment" in body.lower(), body[:600])
+        shot(page, "32-short-term-loan")
+        ctx.close()
+
         # ---- Phase 3: collections dashboard, cash flow, exports ----
         ctx, page = session(admin_cookie, 1366, 900)
         page.goto(base + "/admin/collections"); page.wait_for_selector("text=Collection efficiency", timeout=15000)

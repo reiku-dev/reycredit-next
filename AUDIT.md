@@ -311,3 +311,36 @@ Fix: `/api/logout` still only accepts calls from the site's own pages (Origin / 
 sends JSON anyway, checks the answer, does a full page load to the sign-in page, and says "Couldn't sign out" instead of silently bouncing if it
 ever fails. New checks: `security.test.js` (+2) and the browser test now signs out as a borrower and as an admin and confirms the cookie is gone
 and `/portal` / `/admin` ask for a new sign-in. No other call had the same problem (`/api/rpc` already sends JSON).
+
+## 16. New feature: short-term loans (one payment after a few days)
+
+Asked for: loans paid back after a number of days, less than a month. Your choices: **flat % for the whole term**, **one payment on the due date**,
+**same penalty rate as monthly loans**.
+
+How it works:
+- Loan form → *How it is paid back* → **Short-term: one payment after a few days** → *Pay back after (days)*, 1–31. The rate field becomes
+  *Interest for the whole term (%)*. Example: ₱10,000, 15 days, 10% → interest ₱1,000, one payment of ₱11,000 (+ any processing fee) due start + 15 days.
+- Stored as `terms = 1` plus `loans.term_days`. The server recomputes the totals with the same formula and refuses mismatches, more than 31 days,
+  or a short-term loan with more than one payment. Changing a loan between monthly and short-term needs a written reason (audit `loan.terms_change`).
+- After the due date, an unpaid balance is charged the normal penalty rate (the loan's own or the company default) on the due date, then monthly
+  from the due date while it stays unpaid — the same rule monthly loans use.
+- Agreement PDF: "one (1) payment, N days after the start date", the due date, and "Interest for the N-day term (flat)". New-loan email, statement,
+  admin loan page and portal show "15 days (one payment)", "Amount due" and the due date instead of monthly wording.
+- The form shows the **monthly equivalent** (10% for 15 days = 20% a month) and a **warning** when a loan of ₱10,000 or less is above 6% a month,
+  the SEC nominal-interest ceiling for small loans of up to 4 months. It warns; it does not block. **Check with your lawyer.**
+
+Engine change (`lib/engine.ts`, the first one in this project): an optional `fixedFirstDue` on a loan. When it is absent — every monthly loan — the
+code path is exactly the old one; all existing engine/schedule/penalty tests still pass unchanged. When present: the single bill falls on that date,
+the "move the first bill earlier for an early month label" rule is skipped, and a payment labelled for the due month or any earlier month counts
+toward that one bill (so a loan from Dec 20 due Jan 4 accepts a payment labelled "December").
+
+Database: `shortterm-loans.sql` adds `loans.term_days` (nullable) and a NOT VALID check (1–31 days, terms = 1). Until it is run, saving a
+short-term loan is refused with that instruction and nothing is saved; monthly loans are unaffected.
+
+Tests actually run: `tests/shortterm.test.js` (27 checks: maths, engine fixed date vs monthly rule, cross-month label, penalty after due, server
+validation, missing-column refusal, agreement text via pdftotext, payment closes it, monthly↔short-term edit with reason); full `npm test`
+834 PASS / 0 FAIL; `next build` OK; browser 147 PASS / 0 FAIL (creates a short-term loan through the form, sees the SEC warning, opens the loan).
+
+For your lawyer: the SEC circular for small loans (now SEC MC 14, s. 2025, effective April 1, 2026 per news reports: 6%/month nominal,
+12%/month effective, 5%/month late-payment cap, loans ≤ ₱10,000 up to 4 months) — whether it applies to you, and the "SEC MC 3, s. 2022"
+reference still written on the Interest & charges page, which is the older circular.

@@ -43,6 +43,8 @@ export interface EngineLoan {
   penaltyRate?: number | null;
   /** A Date = cutoff for the due-date penalty rule, null = new rule for all cycles, undefined = default. */
   penaltyFrom?: Date | null;
+  /** Short-term loans: the one due date (start + N days). Unset = the normal monthly due-date rules. */
+  fixedFirstDue?: Date | null;
   bankMonthly?: number;
   bankFee?: number;
   bankTerms?: number;
@@ -142,6 +144,8 @@ export interface LoanRow {
   monthly_amort: number;
   bank_id: number | null;
   due_day: number | null;
+  /** Short-term loan: paid in one go this many days after the start date (terms = 1). null = monthly loan. */
+  term_days?: number | null;
   closed: boolean;
   late_fee?: number | null;
   late_fee_from?: string | null;

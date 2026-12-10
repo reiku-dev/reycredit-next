@@ -53,6 +53,8 @@ export function EditLoanSheet({ loan, open, onOpenChange }: { loan: LoanDetail; 
     startDate: loan.startDateISO,
     principal: String(loan.originalAmount),
     terms: String(loan.terms),
+    repayment: loan.termDays ? "days" : "monthly",
+    termDays: loan.termDays ? String(loan.termDays) : "",
     rate: String(parseFloat(loan.monthlyRate)),
     fee: String(loan.processingFee),
     partner: loan.partner || NO_BANK,

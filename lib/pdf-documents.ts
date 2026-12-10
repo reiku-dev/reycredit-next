@@ -27,6 +27,7 @@ import * as React from "react";
 import path from "path";
 import { peso, fmtDate, balanceFrom, owedToday, round2, lateClauseText, nextBillFrom } from "./engine";
 import LOGO_DATA_URI from "./assets/logo-data-uri";
+import { termText, dueAfterDays } from "./loan-math";
 import SIGNATURE_DATA_URI from "./assets/signature-data-uri";
 
 const e = React.createElement;
@@ -267,11 +268,11 @@ async function buildSoaPdf(cfg: Config, loanRow: LoanWithBorrower, bank: any, pa
           e(Text, { style: S.sec }, "Loan information"),
           kv("Loan", loanRow.loan_name), kv("Start date", fmtDate(loanRow.start_date, "MMMM dd, yyyy")),
           kv("Original amount", peso(loanRow.principal)), kv("Total payable", peso(loanRow.total_payable)),
-          kv("Terms", `${loanRow.terms} months`)
+          kv("Terms", termText(loanRow.terms, loanRow.term_days))
         ),
         e(View, { style: S.card },
           e(Text, { style: S.sec }, "Interest & fees"),
-          kv("Monthly rate", `${Number(loanRow.monthly_rate).toFixed(2)}%`), kv("Total interest", peso(loanRow.total_interest)),
+          kv(Number(loanRow.term_days) > 0 ? `Interest (${loanRow.term_days}-day term)` : "Monthly rate", `${Number(loanRow.monthly_rate).toFixed(2)}%`), kv("Total interest", peso(loanRow.total_interest)),
           kv("Processing fee", peso(loanRow.processing_fee)), ...(lateFee > 0 ? [kv("Late payment fee", `${peso(lateFee)} / late month`)] : []), kv("Financing partner", bank?.name || "\u2014")
         )
       ),
@@ -305,6 +306,9 @@ async function buildAgreementPdf(cfg: Config, loanRow: LoanWithBorrower, bank: a
   const dateStr = fmtDate(now, "MMMM dd, yyyy");
   const startFmt = fmtDate(loanRow.start_date, "MMMM dd, yyyy");
   const dueDay = loanRow.due_day || 1;
+  const shortDays = Number(loanRow.term_days) || 0;
+  const shortDueIso = shortDays ? dueAfterDays(String(loanRow.start_date).slice(0, 10), shortDays) : "";
+  const shortDueStr = shortDueIso ? fmtDate(new Date(shortDueIso + "T00:00:00"), "MMMM dd, yyyy") : "";
   const suffix = dueDay == 1 ? "st" : dueDay == 2 ? "nd" : dueDay == 3 ? "rd" : "th";
   const isCash = (loanRow.loan_name || "").toLowerCase().includes("cash");
   const release = isCash
@@ -336,17 +340,21 @@ async function buildAgreementPdf(cfg: Config, loanRow: LoanWithBorrower, bank: a
       e(Text, { style: S.sec }, "III. Financial disclosure"),
       e(View, { style: [S.card, { marginBottom: 14 }] },
         kv("Principal amount", peso(loanRow.principal)), kv("Loan name", loanRow.loan_name),
-        kv("Loan type", isCash ? "Cash loan" : "Item loan"), kv("Installment terms", `${loanRow.terms} months`),
-        kv("Monthly interest rate", `${Number(loanRow.monthly_rate).toFixed(2)}%`), kv("Processing fee", peso(loanRow.processing_fee)),
+        kv("Loan type", isCash ? "Cash loan" : "Item loan"), kv(shortDays ? "Term" : "Installment terms", termText(loanRow.terms, loanRow.term_days)),
+        kv(shortDays ? `Interest for the ${shortDays}-day term (flat)` : "Monthly interest rate", `${Number(loanRow.monthly_rate).toFixed(2)}%`), kv("Processing fee", peso(loanRow.processing_fee)),
         ...(Number(loanRow.late_fee) > 0 ? [kv("Late payment fee", `${peso(loanRow.late_fee)} per late month`)] : []),
         kv("Total interest", peso(loanRow.total_interest)),
-        kv("Monthly amortization", peso(loanRow.monthly_amort), WARN),
+        ...(shortDays ? [] : [kv("Monthly amortization", peso(loanRow.monthly_amort), WARN)]),
         kv("Total obligation", peso(loanRow.total_payable), OK)
       ),
       e(Text, { style: S.sec }, "IV. Repayment terms"),
-      e(Text, { style: S.prose }, `The BORROWER shall pay the LENDER in ${loanRow.terms} equal monthly installments.`),
+      e(Text, { style: S.prose }, shortDays
+        ? `The BORROWER shall pay the LENDER the total obligation in one (1) payment, ${shortDays} day${shortDays === 1 ? "" : "s"} after the start date.`
+        : `The BORROWER shall pay the LENDER in ${loanRow.terms} equal monthly installments.`),
       e(View, { style: { borderWidth: 1, borderColor: "#fde68a", backgroundColor: "#fffbeb", borderRadius: 6, padding: 9, marginBottom: 12 } },
-        e(Text, { style: { fontSize: 8.5, color: WARN, lineHeight: 1.5 } }, `Monthly amortization: ${peso(loanRow.monthly_amort)}\nDue date: every ${dueDay}${suffix} of the month`)
+        e(Text, { style: { fontSize: 8.5, color: WARN, lineHeight: 1.5 } }, shortDays
+          ? `Amount due: ${peso(loanRow.total_payable)}\nDue date: ${shortDueStr}`
+          : `Monthly amortization: ${peso(loanRow.monthly_amort)}\nDue date: every ${dueDay}${suffix} of the month`)
       ),
       e(Text, { style: S.sec }, "V. Default and penalties"),
       e(Text, { style: S.prose },

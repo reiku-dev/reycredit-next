@@ -44,3 +44,34 @@ export function bankRateFromMonthly(principal: number, monthly: number, months: 
   if (principal <= 0 || monthly <= 0 || months <= 0) return 0;
   return ((monthly * months - principal) / principal / months) * 100;
 }
+
+/* ---------------- Short-term loans (one payment after N days) ---------------- */
+
+/** Longest short-term loan, in days. Anything longer is a monthly loan. */
+export const MAX_TERM_DAYS = 31;
+
+/** "6 months" or "15 days (one payment)". */
+export function termText(terms: number, termDays?: number | null): string {
+  const d = Number(termDays) || 0;
+  if (d > 0) return `${d} day${d === 1 ? "" : "s"} (one payment)`;
+  const m = Number(terms) || 0;
+  return `${m} month${m === 1 ? "" : "s"}`;
+}
+
+/** The due date of a short-term loan: the start date plus N calendar days (dates as yyyy-mm-dd, no time zone involved). */
+export function dueAfterDays(startISO: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(startISO || ""));
+  if (!m || !(Number(days) > 0)) return "";
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + Number(days)));
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * A flat rate for a short term, expressed per 30 days, so it can be compared with monthly rates and with the
+ * SEC ceiling for small loans (6% a month nominal interest for loans of PHP 10,000 or less, up to 4 months).
+ * Example: 10% for 15 days = 20% a month.
+ */
+export function monthlyEquivalentRate(ratePct: number, days: number): number {
+  const r = Number(ratePct) || 0, d = Number(days) || 0;
+  return d > 0 ? Math.round(((r * 30) / d) * 100) / 100 : 0;
+}

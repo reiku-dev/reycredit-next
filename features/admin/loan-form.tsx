@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Card } from "@/components/ui/card";
 import { useBanks, useConfig } from "@/lib/client/queries";
 import { todayISO } from "@/lib/client/format";
-import { bankMonthlyFromRate, bankRateFromMonthly, loanPreview } from "@/lib/loan-math";
+import { bankMonthlyFromRate, bankRateFromMonthly, dueAfterDays, loanPreview, MAX_TERM_DAYS, monthlyEquivalentRate } from "@/lib/loan-math";
 
 const num = (label: string, opts: { min?: number; max?: number; int?: boolean; required?: boolean } = {}) =>
   z
@@ -41,6 +41,9 @@ export const loanFormSchema = z.object({
   startDate: z.string().min(1, "Choose the start date."),
   principal: num("the amount borrowed", { min: 1, required: true }),
   terms: num("the number of months", { min: 1, max: 120, int: true, required: true }),
+  /** monthly = instalments every month; days = one payment after a few days (short-term loan) */
+  repayment: z.enum(["monthly", "days"]),
+  termDays: num("the number of days", { min: 1, max: MAX_TERM_DAYS, int: true }),
   rate: num("the monthly rate", { min: 0, max: 100, required: true }),
   fee: num("the processing fee", { min: 0 }),
   partner: z.string(),
@@ -51,6 +54,8 @@ export const loanFormSchema = z.object({
   bankTerms: num("the bank's months", { min: 0, int: true }),
   bankMonthly: num("the bank's monthly payment", { min: 0 }),
   bankFee: num("the bank's fee", { min: 0 }),
+}).superRefine((v, ctx) => {
+  if (v.repayment === "days" && !String(v.termDays).trim()) ctx.addIssue({ code: "custom", path: ["termDays"], message: "Enter after how many days it is paid back." });
 });
 export type LoanFormValues = z.infer<typeof loanFormSchema>;
 
@@ -60,7 +65,7 @@ export const LOAN_TYPES = ["Cash Loan", "Item Loan", "Salary Loan", "Business Lo
 export function emptyLoanForm(defaults: Partial<LoanFormValues> = {}): LoanFormValues {
   return {
     name: "", email: "", contact: "", address: "", idNum: "", ccEmail: "",
-    loanType: "Cash Loan", loanName: "", startDate: todayISO(), principal: "", terms: "", rate: "", fee: "0",
+    loanType: "Cash Loan", loanName: "", startDate: todayISO(), principal: "", terms: "", repayment: "monthly", termDays: "", rate: "", fee: "0",
     partner: NO_BANK, dueDay: "", lateFee: "", lateFeeFrom: "", penaltyRate: "", bankTerms: "", bankMonthly: "", bankFee: "",
     ...defaults,
   };
@@ -68,14 +73,16 @@ export function emptyLoanForm(defaults: Partial<LoanFormValues> = {}): LoanFormV
 
 /** The payload shape the server's addNewBorrower / addLoanToExistingBorrower / updateBorrower expect. */
 export function toServerPayload(v: LoanFormValues, opts: { includeBankCost: boolean }) {
-  const principal = Number(v.principal) || 0, terms = Number(v.terms) || 0, rate = Number(v.rate) || 0, fee = Number(v.fee) || 0;
+  const short = v.repayment === "days";
+  // a short-term loan is one payment: terms = 1 and the rate is the flat interest for the whole term
+  const principal = Number(v.principal) || 0, terms = short ? 1 : Number(v.terms) || 0, rate = Number(v.rate) || 0, fee = Number(v.fee) || 0;
   const f = loanPreview({ principal, rate, terms, fee });
   const payload: Record<string, unknown> = {
     name: v.name, email: v.email, contact: v.contact, address: v.address, idNum: v.idNum, ccEmail: v.ccEmail,
     loanType: v.loanType, loanName: v.loanName, startDate: v.startDate,
-    principal, terms, rate, fee,
+    principal, terms, rate, fee, termDays: short ? Number(v.termDays) || 0 : 0,
     totalInterest: round2(f.interest), totalPayable: round2(f.total), monthlyAmort: round2(f.amort),
-    partner: v.partner === NO_BANK ? "" : v.partner, dueDay: Number(v.dueDay) || 0,
+    partner: v.partner === NO_BANK ? "" : v.partner, dueDay: short ? 0 : Number(v.dueDay) || 0,
     lateFee: Number(v.lateFee) || 0, lateFeeFrom: v.lateFeeFrom || "",
     // blank = follow the company default penalty in Settings
     penaltyRate: String(v.penaltyRate).trim() === "" ? "" : Number(v.penaltyRate),
@@ -112,20 +119,33 @@ function Section({ title, description, children, icon: Icon }: { title: string; 
 
 /** Shows the amounts the borrower will be billed, live as the terms are typed. */
 export function LoanPreview({ form }: { form: Form }) {
-  const [principal, rate, terms, fee] = useWatch({ control: form.control, name: ["principal", "rate", "terms", "fee"] });
-  const f = loanPreview({ principal: Number(principal), rate: Number(rate), terms: Number(terms), fee: Number(fee) });
-  const ready = Number(principal) > 0 && Number(terms) > 0;
+  const [principal, rate, terms, fee, repayment, termDays, startDate] = useWatch({ control: form.control, name: ["principal", "rate", "terms", "fee", "repayment", "termDays", "startDate"] });
+  const short = repayment === "days";
+  const f = loanPreview({ principal: Number(principal), rate: Number(rate), terms: short ? 1 : Number(terms), fee: Number(fee) });
+  const ready = Number(principal) > 0 && (short ? Number(termDays) > 0 : Number(terms) > 0);
+  const due = short ? dueAfterDays(startDate, Number(termDays)) : "";
+  const perMonth = short ? monthlyEquivalentRate(Number(rate), Number(termDays)) : Number(rate) || 0;
+  // SEC ceiling for small loans (PHP 10,000 or less, up to 4 months): 6% a month nominal interest. A warning, not a block.
+  const overCap = ready && Number(principal) <= 10000 && perMonth > 6;
   return (
     <Card className="bg-muted/30 p-4 shadow-none" aria-live="polite">
       <p className="mb-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">What the borrower will pay</p>
       <KeyValue
         rows={[
           { label: "Total interest", value: ready ? <Money value={f.interest} /> : "—" },
-          { label: "Monthly amortization", value: ready ? <Money value={f.amort} /> : "—" },
+          short
+            ? { label: "One payment, due", value: ready && due ? new Date(due + "T00:00:00").toLocaleDateString("en-PH", { month: "long", day: "numeric", year: "numeric" }) : "—" }
+            : { label: "Monthly amortization", value: ready ? <Money value={f.amort} /> : "—" },
           { label: "Processing fee (billed once)", value: <Money value={Number(fee) || 0} /> },
+          ...(short && ready ? [{ label: "Same as a monthly rate of", value: `${perMonth}% a month` }] : []),
           { label: <span className="font-semibold text-foreground">Total payable</span>, value: ready ? <Money value={f.total} className="text-base font-semibold" /> : "—" },
         ]}
       />
+      {overCap ? (
+        <Alert variant="warning" className="mt-3" data-testid="sec-cap-warning">
+          This equals {perMonth}% a month. For loans of ₱10,000 or less up to 4 months, the SEC ceiling for lending and financing companies is 6% a month nominal interest. Check with your lawyer before using this rate.
+        </Alert>
+      ) : null}
     </Card>
   );
 }
@@ -146,6 +166,8 @@ export function LoanFormFields({
   const { data: config } = useConfig();
   const partner = useWatch({ control, name: "partner" });
   const loanType = useWatch({ control, name: "loanType" });
+  const repayment = useWatch({ control, name: "repayment" });
+  const short = repayment === "days";
   const [principal, terms, bankMonthly, bankTermsV] = useWatch({ control, name: ["principal", "terms", "bankMonthly", "bankTerms"] });
   const bank = banks?.find((b) => b.bank === partner);
   const [bankRate, setBankRate] = React.useState("");
@@ -188,7 +210,7 @@ export function LoanFormFields({
         </Section>
       ) : null}
 
-      <Section title="Loan terms" description="Interest is a flat monthly rate on the amount borrowed.">
+      <Section title="Loan terms" description={short ? "Short-term: the borrower pays everything back in one payment after the number of days you set." : "Interest is a flat monthly rate on the amount borrowed."}>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Loan type" required error={e.loanType?.message}>
             <Select value={loanType} onValueChange={(v) => setValue("loanType", v, { shouldValidate: true })}>
@@ -213,10 +235,31 @@ export function LoanFormFields({
           <Field label="Start date" htmlFor="lf-start" required error={e.startDate?.message}>
             <Input id="lf-start" type="date" {...register("startDate")} aria-invalid={!!e.startDate} />
           </Field>
-          <Field label="Term (months)" htmlFor="lf-terms" required error={e.terms?.message}>
-            <Input id="lf-terms" inputMode="numeric" {...register("terms")} aria-invalid={!!e.terms} />
+          <Field label="How it is paid back" className="sm:col-span-2">
+            <Select value={repayment} onValueChange={(v) => {
+              setValue("repayment", v as "monthly" | "days", { shouldValidate: true });
+              // a short-term loan is one payment; going back to monthly asks for the months again
+              setValue("terms", v === "days" ? "1" : "", { shouldValidate: v === "days" });
+            }}>
+              <SelectTrigger aria-label="How it is paid back" data-testid="lf-repayment">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="monthly">Monthly installments</SelectItem>
+                <SelectItem value="days">Short-term: one payment after a few days</SelectItem>
+              </SelectContent>
+            </Select>
           </Field>
-          <Field label="Interest per month (%)" htmlFor="lf-rate" required error={e.rate?.message}>
+          {short ? (
+            <Field label="Pay back after (days)" htmlFor="lf-days" required error={e.termDays?.message} hint={`1 to ${MAX_TERM_DAYS} days. The whole amount is due on that day.`}>
+              <Input id="lf-days" inputMode="numeric" {...register("termDays")} aria-invalid={!!e.termDays} />
+            </Field>
+          ) : (
+            <Field label="Term (months)" htmlFor="lf-terms" required error={e.terms?.message}>
+              <Input id="lf-terms" inputMode="numeric" {...register("terms")} aria-invalid={!!e.terms} />
+            </Field>
+          )}
+          <Field label={short ? "Interest for the whole term (%)" : "Interest per month (%)"} htmlFor="lf-rate" required error={e.rate?.message} hint={short ? "Flat: e.g. 10% of ₱10,000 = ₱1,000, whether it is 7 or 15 days." : undefined}>
             <Input id="lf-rate" inputMode="decimal" {...register("rate")} aria-invalid={!!e.rate} />
           </Field>
           <Field label="Processing fee (₱)" htmlFor="lf-fee" error={e.fee?.message} hint="Charged once, on the first bill.">
@@ -254,7 +297,11 @@ export function LoanFormFields({
               </SelectContent>
             </Select>
           </Field>
-          {partner === NO_BANK || !bank ? (
+          {short ? (
+            <div className="flex items-end">
+              <p className="rounded-lg border bg-muted/30 px-3 py-2 text-[13px] text-muted-foreground">One due date: the start date plus the number of days above. The bank&apos;s billing days don&apos;t change it.</p>
+            </div>
+          ) : partner === NO_BANK || !bank ? (
             <Field label="Due day of the month" htmlFor="lf-due" error={e.dueDay?.message} hint="1–31. Defaults to the 1st.">
               <Input id="lf-due" inputMode="numeric" {...register("dueDay")} aria-invalid={!!e.dueDay} />
             </Field>

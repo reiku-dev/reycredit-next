@@ -6,6 +6,7 @@
     ============================================================ */
 import type { Config, LoanRow, BankRow, PaymentRow, ScheduleRow, MailAttachment } from "./types";
 import { peso, fmtDate } from "./engine";
+import { termText } from "./loan-math";
 
 /**
  * Email-body logo: a real hosted URL on the app's own domain, not the base64
@@ -149,11 +150,12 @@ function welcomeEmail(cfg: Config, { name, email, loanName, link, hours }: { nam
   return { subject: `Welcome to ${cfg.COMPANY_NAME} \u2014 your portal is ready`, html: shell(cfg, "Account created", body, "Sent because a loan account was opened in your name.") };
 }
 
-function newLoanEmail(cfg: Config, { name, loanName, principal, monthlyRate, fee, totalInterest, totalPayable, terms, monthlyAmort, dueDateStr, lateFee }: { name: string; loanName: string; principal: number; monthlyRate: string | number; fee: number; totalInterest: number; totalPayable: number; terms: number; monthlyAmort: number; dueDateStr: string; lateFee?: number }) {
+function newLoanEmail(cfg: Config, { name, loanName, principal, monthlyRate, fee, totalInterest, totalPayable, terms, termDays, monthlyAmort, dueDateStr, lateFee }: { name: string; loanName: string; principal: number; monthlyRate: string | number; fee: number; totalInterest: number; totalPayable: number; terms: number; termDays?: number; monthlyAmort: number; dueDateStr: string; lateFee?: number }) {
+  const short = Number(termDays) > 0;
   const body = title(`New loan added, ${name}`)
     + text("A new loan is now on your account. The signed agreement is attached as a PDF.")
-    + hero("Monthly amortization", peso(monthlyAmort), `First payment due ${dueDateStr}`)
-    + panel("Loan summary", table(row("Loan", loanName) + row("Principal", peso(principal)) + row("Monthly rate", monthlyRate) + row("Processing fee", peso(fee)) + (Number(lateFee) > 0 ? row("Late payment fee", `${peso(lateFee)} per late month`) : "") + row("Total interest", peso(totalInterest)) + row("Total payable", peso(totalPayable)) + row("Terms", `${terms} months`)))
+    + (short ? hero("Amount due", peso(totalPayable), `One payment, due ${dueDateStr}`) : hero("Monthly amortization", peso(monthlyAmort), `First payment due ${dueDateStr}`))
+    + panel("Loan summary", table(row("Loan", loanName) + row("Principal", peso(principal)) + row(short ? `Interest for the ${termDays}-day term` : "Monthly rate", monthlyRate) + row("Processing fee", peso(fee)) + (Number(lateFee) > 0 ? row("Late payment fee", `${peso(lateFee)} per late month`) : "") + row("Total interest", peso(totalInterest)) + row("Total payable", peso(totalPayable)) + row("Terms", termText(terms, termDays))))
     + attached(`Loan agreement — ${loanName}`, "Review, sign and keep a copy.")
     + lateNotice(cfg, lateFee)
     + button(cfg, "View this loan") + support(cfg);
@@ -177,7 +179,7 @@ function statementEmail(cfg: Config, { name, loanName, monthLabel, next, pct, ba
     + (next && next.overdueSeparate > 0 ? notice(`Also overdue: <strong>${peso(next.overdueSeparate)}</strong>, listed separately. It is billed together with your next installment when its statement is issued on ${next.mergesOn}.`, "bad") : "")
     + pair("Outstanding", peso(balance), "bad", "Paid to date", peso(paid), "ok")
     + progress(pct, "Repayment progress")
-    + panel("This loan", table(row("Monthly amortization", peso(monthlyAmort)) + row("Remaining terms", `${remaining} months`) + row("Next payment due", dueStr, `color:${BAD};`)))
+    + panel("This loan", table(row("Monthly amortization", peso(monthlyAmort)) + row("Remaining terms", `${remaining} month${remaining === 1 ? "" : "s"}`) + row("Next payment due", dueStr, `color:${BAD};`)))
     + panel("Recent payments", table(rows))
     + attached(`Statement of account — ${monthLabel}`, "The full statement is available any time in your portal.")
     + button(cfg, "Open my portal") + support(cfg);
@@ -194,7 +196,7 @@ function reminderEmail(cfg: Config, { name, loanName, amount, dueStr, days, bala
     + hero("Amount due", peso(amount), `Due ${dueStr}`, days < 0 ? "bad" : null)
     + (hasCarry ? notice(`This includes <strong>${peso(carryAmount)}</strong> carried over from earlier months.`, "bad") : "")
     + ((overdueSeparate || 0) > 0 ? notice(`Also overdue: <strong>${peso(overdueSeparate)}</strong> (penalty and late fees included), listed separately. It is billed together with your next installment when its statement is issued on ${mergesOn}.`, "bad") : "")
-    + panel("Account summary", table(row("Loan", loanName) + row("Remaining balance", peso(balance), `color:${BAD};`) + row("Months remaining", `${remaining} months`)))
+    + panel("Account summary", table(row("Loan", loanName) + row("Remaining balance", peso(balance), `color:${BAD};`) + row("Months remaining", `${remaining} month${remaining === 1 ? "" : "s"}`)))
     + panel("Where to pay", channels)
     + lateNotice(cfg, lateFee)
     + button(cfg, "View my account")
@@ -225,7 +227,7 @@ function receiptEmail(cfg: Config, { name, loanName, amount, month, dateStr, met
       + (applied ? row("Applied to your loan", peso(applied.toInstalments)) + row("Applied to penalty &amp; late fees", peso(applied.toCharges)) : "")))
     + pair("Remaining balance", peso(balance), "bad", "Paid to date", peso(paid), "ok")
     + progress(pct, "Repayment progress")
-    + panel("Next payment", table(row("Due date", next ? fmtDate(next.dueDateObj, "MMMM dd, yyyy") : "—") + row("Amount", next ? peso(next.bill) : peso(0), `color:${WARN};`) + (next && next.overdueSeparate > 0 ? row("Overdue (separate)", peso(next.overdueSeparate), `color:${BAD};`) : "") + row("Months remaining", `${remaining} months`)))
+    + panel("Next payment", table(row("Due date", next ? fmtDate(next.dueDateObj, "MMMM dd, yyyy") : "—") + row("Amount", next ? peso(next.bill) : peso(0), `color:${WARN};`) + (next && next.overdueSeparate > 0 ? row("Overdue (separate)", peso(next.overdueSeparate), `color:${BAD};`) : "") + row("Months remaining", `${remaining} month${remaining === 1 ? "" : "s"}`)))
     + button(cfg, "View my account") + support(cfg);
   return { subject: `Receipt ${receiptNo} — ${cfg.COMPANY_NAME}`, html: shell(cfg, "Official receipt", body, "Keep this email as proof of payment.") };
 }
